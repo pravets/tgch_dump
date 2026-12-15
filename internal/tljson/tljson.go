@@ -48,9 +48,17 @@ func convert(v reflect.Value) any {
 	if ti, ok := v.Interface().(typeInfoer); ok {
 		return convertTyped(v, ti.TypeInfo())
 	}
-	if v.Kind() == reflect.Struct && v.CanAddr() {
-		if ti, ok := v.Addr().Interface().(typeInfoer); ok {
-			return convertTyped(v, ti.TypeInfo())
+	if v.Kind() == reflect.Struct {
+		pv := v
+		if !pv.CanAddr() {
+			p := reflect.New(v.Type())
+			p.Elem().Set(v)
+			pv = p
+		} else {
+			pv = pv.Addr()
+		}
+		if ti, ok := pv.Interface().(typeInfoer); ok {
+			return convertTyped(pv, ti.TypeInfo())
 		}
 	}
 	switch v.Kind() {
@@ -115,8 +123,8 @@ func convertTyped(v reflect.Value, typ tdp.Type) any {
 		}
 		sv = sv.Elem()
 	}
-	for _, f := range typ.Fields {
-		if f.SchemaName == "flags" {
+	for i, f := range typ.Fields {
+		if i == 0 && f.SchemaName == "flags" {
 			continue
 		}
 		fv := sv.FieldByName(f.Name)

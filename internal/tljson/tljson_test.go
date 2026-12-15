@@ -49,6 +49,24 @@ func TestMarshalMessageWithRich(t *testing.T) {
 	}
 }
 
+func TestMarshalValueStruct(t *testing.T) {
+	msg := tg.Message{ID: 7}
+	data, err := Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["@type"] != "message" {
+		t.Fatalf("@type = %v", got["@type"])
+	}
+	if _, ok := got["id"]; !ok {
+		t.Fatalf("missing id key: %s", data)
+	}
+}
+
 func TestMarshalInt64AsString(t *testing.T) {
 	photo := &tg.Photo{ID: 1234567890123, Date: 1700000000}
 	data, err := Marshal(photo)

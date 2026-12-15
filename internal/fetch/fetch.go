@@ -84,6 +84,27 @@ func resultMessages(res tg.MessagesMessagesClass) []tg.MessageClass {
 	return nil
 }
 
+func rawMessageID(r tg.MessageClass) int {
+	switch v := r.(type) {
+	case *tg.Message:
+		return v.ID
+	case *tg.MessageService:
+		return v.ID
+	case *tg.MessageEmpty:
+		return v.ID
+	}
+	return 0
+}
+
+func rawLastID(raw []tg.MessageClass) int {
+	for i := len(raw) - 1; i >= 0; i-- {
+		if id := rawMessageID(raw[i]); id > 0 {
+			return id
+		}
+	}
+	return 0
+}
+
 func (f *Fetcher) sleepWait(ctx context.Context, d time.Duration) error {
 	if f.sleep != nil {
 		return f.sleep(ctx, d)
@@ -131,10 +152,50 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 	if err != nil {
 		return res, err
 	}
+	watermark := st.LastMessageID
 	saveState := func() error { return f.Store.SaveState(slug, st) }
 	offsetID := 0
 	got := 0
-	maxNewID := st.LastMessageID
+	var pending []*tg.Message
+
+	// flush processes a newest-first batch while keeping a trailing album run
+	// that may continue on the next page. When force is true all messages are
+	// processed.
+	flush := func(batch []*tg.Message, force bool) ([]*tg.Message, error) {
+		if len(batch) == 0 {
+			return nil, nil
+		}
+		split := len(batch)
+		if !force {
+			if gid := groupedID(batch[len(batch)-1]); gid != 0 {
+				i := len(batch) - 1
+				for i > 0 && groupedID(batch[i-1]) == gid {
+					i--
+				}
+				split = i
+			}
+		}
+		if split > 0 {
+			r, err := f.processUnit(ctx, slug, batch[:split], &st)
+			if err != nil {
+				return nil, err
+			}
+			res.Added += r.Added
+			res.Updated += r.Updated
+			for _, m := range batch[:split] {
+				if m.ID > st.LastMessageID {
+					st.LastMessageID = m.ID
+				}
+			}
+		}
+		if split < len(batch) {
+			held := make([]*tg.Message, len(batch[split:]))
+			copy(held, batch[split:])
+			return held, nil
+		}
+		return nil, nil
+	}
+
 	for {
 		pageSize := 100
 		if limit > 0 && limit-got < pageSize {
@@ -151,36 +212,35 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 		if err != nil {
 			return res, fmt.Errorf("get history offset %d: %w", offsetID, err)
 		}
-		msgs := toMessages(resultMessages(resp))
-		if len(msgs) == 0 {
+		raw := resultMessages(resp)
+		if len(raw) == 0 {
 			break
 		}
+		msgs := toMessages(raw)
 		var fresh []*tg.Message
 		reachWatermark := false
 		for _, m := range msgs {
-			if st.LastMessageID > 0 && m.ID <= st.LastMessageID {
+			if watermark > 0 && m.ID <= watermark {
 				reachWatermark = true
 				break
 			}
 			fresh = append(fresh, m)
 		}
 		if len(fresh) > 0 {
-			r, err := f.processUnit(ctx, slug, fresh, &st)
+			batch := make([]*tg.Message, 0, len(pending)+len(fresh))
+			batch = append(batch, pending...)
+			batch = append(batch, fresh...)
+			pending, err = flush(batch, false)
 			if err != nil {
 				return res, err
 			}
-			res.Added += r.Added
-			res.Updated += r.Updated
-			if first := fresh[0].ID; first > maxNewID {
-				maxNewID = first
-			}
 		}
 		// limit считает сообщения, а не посты
-		got += len(msgs)
-		if st.LastMessageID > 0 && reachWatermark {
+		got += len(raw)
+		if watermark > 0 && reachWatermark {
 			break
 		}
-		lastID := msgs[len(msgs)-1].ID
+		lastID := rawLastID(raw)
 		if lastID <= 0 || lastID == offsetID {
 			break
 		}
@@ -192,8 +252,10 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 			return res, err
 		}
 	}
-	if maxNewID > st.LastMessageID {
-		st.LastMessageID = maxNewID
+	if len(pending) > 0 {
+		if _, err := flush(pending, true); err != nil {
+			return res, err
+		}
 	}
 	st.LastScanUnix = time.Now().Unix()
 	if err := f.Store.SaveState(slug, st); err != nil {
@@ -233,10 +295,24 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 	units := unitsOf(msgs)
 	seen := map[int]bool{}
 	for _, u := range units {
-		// альбом целиком: если в окно попал не весь альбом, пропускаем
-		if len(u.msgs) > 1 && !f.fullAlbum(ctx, ip, u) {
-			seen[u.id] = true
-			continue
+		// альбом целиком (даже если в окне оказался один его элемент):
+		// неполный альбом пропускаем и помечаем все его id как увиденные,
+		// чтобы sweep удаления его не тронул
+		isAlbum := false
+		for _, m := range u.msgs {
+			if groupedID(m) != 0 {
+				isAlbum = true
+				break
+			}
+		}
+		if isAlbum {
+			ids, complete := f.albumIDs(ctx, ip, u)
+			for _, id := range ids {
+				seen[id] = true
+			}
+			if !complete {
+				continue
+			}
 		}
 		seen[u.id] = true
 		raw, err := encodeUnit(u.msgs)
@@ -290,24 +366,34 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 	return res, nil
 }
 
-func (f *Fetcher) fullAlbum(ctx context.Context, ip tg.InputPeerClass, u postUnit) bool {
+// albumIDs fetches the history around an album unit and returns every message
+// ID sharing its GroupedID plus whether the unit already contains the complete
+// album.
+func (f *Fetcher) albumIDs(ctx context.Context, ip tg.InputPeerClass, u postUnit) ([]int, bool) {
+	gid := groupedID(u.msgs[0])
+	seen := map[int]bool{}
+	var ids []int
+	for _, m := range u.msgs {
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			ids = append(ids, m.ID)
+		}
+	}
 	resp, err := f.getHistory(ctx, &tg.MessagesGetHistoryRequest{
 		Peer:     ip,
 		OffsetID: u.id + 11,
 		Limit:    15,
 	}, nil)
 	if err != nil {
-		return false
+		return ids, false
 	}
-	msgs := toMessages(resultMessages(resp))
-	gid := groupedID(u.msgs[0])
-	n := 0
-	for _, m := range msgs {
-		if groupedID(m) == gid {
-			n++
+	for _, m := range toMessages(resultMessages(resp)) {
+		if groupedID(m) == gid && !seen[m.ID] {
+			seen[m.ID] = true
+			ids = append(ids, m.ID)
 		}
 	}
-	return n >= len(u.msgs)
+	return ids, len(ids) == len(u.msgs)
 }
 
 func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Message, st *store.State) (SyncResult, error) {

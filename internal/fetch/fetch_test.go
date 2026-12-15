@@ -18,9 +18,12 @@ import (
 
 type fakeAPI struct {
 	msgs     []*tg.Message // newest-first, like Telegram
+	items    []tg.MessageClass
+	pages    [][]tg.MessageClass
 	requests []*tg.MessagesGetHistoryRequest
 	floods   []error
 	calls    int
+	onCall   func(call int)
 }
 
 func (f *fakeAPI) MessagesGetHistory(ctx context.Context, req *tg.MessagesGetHistoryRequest) (tg.MessagesMessagesClass, error) {
@@ -30,16 +33,31 @@ func (f *fakeAPI) MessagesGetHistory(ctx context.Context, req *tg.MessagesGetHis
 		f.floods = f.floods[1:]
 		return nil, err
 	}
+	if f.onCall != nil {
+		f.onCall(f.calls)
+	}
+	if len(f.pages) > 0 {
+		p := f.pages[0]
+		f.pages = f.pages[1:]
+		return &tg.MessagesMessages{Messages: p}, nil
+	}
 	f.requests = append(f.requests, req)
+	all := f.items
+	if all == nil {
+		for _, m := range f.msgs {
+			all = append(all, m)
+		}
+	}
 	var out []tg.MessageClass
-	for _, m := range f.msgs {
-		if req.OffsetID > 0 && m.ID >= req.OffsetID {
+	for _, m := range all {
+		id := rawMessageID(m)
+		if req.OffsetID > 0 && id >= req.OffsetID {
 			continue
 		}
-		if req.MaxID > 0 && m.ID >= req.MaxID {
+		if req.MaxID > 0 && id >= req.MaxID {
 			continue
 		}
-		if req.MinID > 0 && m.ID <= req.MinID {
+		if req.MinID > 0 && id <= req.MinID {
 			continue
 		}
 		out = append(out, m)
@@ -263,6 +281,188 @@ func TestGetHistoryFloodWaitHonorsContext(t *testing.T) {
 	f := &Fetcher{API: api, Store: mustStore(t)}
 	if _, err := f.Sync(ctx, "chan", peer(), 0); err == nil {
 		t.Fatal("expected context error")
+	}
+}
+
+func TestSyncAlbumAcrossPages(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m12 := &tg.Message{ID: 12, GroupedID: 9, Message: "c", Date: 12}
+	m11 := &tg.Message{ID: 11, GroupedID: 9, Message: "b", Date: 11}
+	m10 := &tg.Message{ID: 10, GroupedID: 9, Message: "a", Date: 10}
+	api := &fakeAPI{
+		pages: [][]tg.MessageClass{{m12, m11}, {m10}, {}},
+		msgs:  []*tg.Message{m12, m11, m10},
+	}
+	f := &Fetcher{API: api, Store: s}
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res != (SyncResult{Added: 1}) {
+		t.Fatalf("sync = %+v", res)
+	}
+	ids, err := s.IDs("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || ids[0] != 10 {
+		t.Fatalf("post ids = %v", ids)
+	}
+	p, _, err := s.ReadPost("chan", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.AlbumIDs) != 3 || p.AlbumIDs[0] != 10 || p.AlbumIDs[2] != 12 {
+		t.Fatalf("album ids = %v", p.AlbumIDs)
+	}
+	st, _ := s.LoadState("chan")
+	if st.LastMessageID != 12 || len(st.Hashes) != 1 || st.Hashes["10"] == "" {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
+func TestRescanPartialAlbumSingleMember(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m12 := &tg.Message{ID: 12, GroupedID: 9, Message: "c", Date: 12}
+	m11 := &tg.Message{ID: 11, GroupedID: 9, Message: "b", Date: 11}
+	m10 := &tg.Message{ID: 10, GroupedID: 9, Message: "a", Date: 10}
+	api := &fakeAPI{msgs: []*tg.Message{m12, m11, m10}}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	// Window of 1 contains only the newest album member (id 12).
+	res, err := f.Rescan(context.Background(), "chan", peer(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res != (SyncResult{}) {
+		t.Fatalf("rescan = %+v", res)
+	}
+	if s.Exists("chan", 12) {
+		t.Fatal("partial album was rewritten under id 12")
+	}
+	if !s.Exists("chan", 10) {
+		t.Fatal("existing album post was deleted")
+	}
+	p, _, err := s.ReadPost("chan", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Deleted {
+		t.Fatal("existing album post marked deleted")
+	}
+	ids, _ := s.IDs("chan")
+	if len(ids) != 1 || ids[0] != 10 {
+		t.Fatalf("post ids = %v", ids)
+	}
+}
+
+func TestRescanCompleteAlbumWindow(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m21 := &tg.Message{ID: 21, GroupedID: 5, Message: "b", Date: 21}
+	m20 := &tg.Message{ID: 20, GroupedID: 5, Message: "a", Date: 20}
+	api := &fakeAPI{msgs: []*tg.Message{m21, m20}}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	m20.Message = "a edited"
+	res, err := f.Rescan(context.Background(), "chan", peer(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 0 || res.Updated != 1 || res.Deleted != 0 {
+		t.Fatalf("rescan = %+v", res)
+	}
+	ids, _ := s.IDs("chan")
+	if len(ids) != 1 || ids[0] != 20 {
+		t.Fatalf("post ids = %v", ids)
+	}
+	p, _, err := s.ReadPost("chan", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p.Body, "a edited") || len(p.AlbumIDs) != 2 {
+		t.Fatalf("post = %+v", p)
+	}
+}
+
+func TestSyncServiceOnlyPage(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc8 := &tg.MessageService{ID: 8}
+	svc7 := &tg.MessageService{ID: 7}
+	m6 := msg(6, "six")
+	m5 := msg(5, "five")
+	api := &fakeAPI{
+		pages: [][]tg.MessageClass{{svc8, svc7}, {m6, m5}, {}},
+		msgs:  []*tg.Message{m6, m5},
+	}
+	f := &Fetcher{API: api, Store: s}
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res != (SyncResult{Added: 2}) {
+		t.Fatalf("sync = %+v", res)
+	}
+	ids, _ := s.IDs("chan")
+	if len(ids) != 2 || ids[0] != 5 || ids[1] != 6 {
+		t.Fatalf("post ids = %v", ids)
+	}
+}
+
+func TestSyncPersistsWatermarkMidLoop(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := []*tg.Message{msg(5, "five"), msg(4, "four"), msg(3, "three"), msg(2, "two"), msg(1, "one")}
+	api := &fakeAPI{
+		pages: [][]tg.MessageClass{
+			{ms[0], ms[1]},
+			{ms[2], ms[3], ms[4]},
+			{},
+		},
+		msgs: ms,
+	}
+	var seenLast int
+	api.onCall = func(call int) {
+		if call == 2 {
+			st, err := s.LoadState("chan")
+			if err != nil {
+				t.Fatal(err)
+			}
+			seenLast = st.LastMessageID
+		}
+	}
+	f := &Fetcher{API: api, Store: s}
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 5 {
+		t.Fatalf("sync = %+v", res)
+	}
+	if seenLast != 5 {
+		t.Fatalf("mid-sync persisted LastMessageID = %d, want 5", seenLast)
 	}
 }
 

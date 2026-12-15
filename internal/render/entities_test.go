@@ -43,3 +43,108 @@ func TestEntitiesNestedBoldItalic(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestEntitiesMarkupTable(t *testing.T) {
+	tests := []struct {
+		name     string
+		text     string
+		entities []tg.MessageEntityClass
+		want     string
+	}{
+		{
+			name:     "underline",
+			text:     "abc",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityUnderline{Offset: 0, Length: 3}},
+			want:     "<u>abc</u>",
+		},
+		{
+			name:     "strike",
+			text:     "abc",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityStrike{Offset: 0, Length: 3}},
+			want:     "~~abc~~",
+		},
+		{
+			name:     "code",
+			text:     "abc",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityCode{Offset: 0, Length: 3}},
+			want:     "`abc`",
+		},
+		{
+			name:     "pre with language",
+			text:     "abc",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityPre{Offset: 0, Length: 3, Language: "go"}},
+			want:     "```go\nabc\n```",
+		},
+		{
+			name:     "spoiler",
+			text:     "abc",
+			entities: []tg.MessageEntityClass{&tg.MessageEntitySpoiler{Offset: 0, Length: 3}},
+			want:     "||abc||",
+		},
+		{
+			name:     "custom emoji",
+			text:     "😀",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityCustomEmoji{Offset: 0, Length: 2, DocumentID: 123}},
+			want:     "😀 <!-- custom_emoji document_id=123 -->",
+		},
+		{
+			name:     "blockquote",
+			text:     "abc",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityBlockquote{Offset: 0, Length: 3}},
+			want:     "\n> abc\n",
+		},
+		{
+			name:     "mention pass-through",
+			text:     "hi @bob",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityMention{Offset: 3, Length: 4}},
+			want:     "hi @bob",
+		},
+		{
+			name:     "mention name pass-through",
+			text:     "Bob",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityMentionName{Offset: 0, Length: 3, UserID: 42}},
+			want:     "Bob",
+		},
+		{
+			name: "mention with bold",
+			text: "hi @bob",
+			entities: []tg.MessageEntityClass{
+				&tg.MessageEntityBold{Offset: 0, Length: 2},
+				&tg.MessageEntityMention{Offset: 3, Length: 4},
+			},
+			want: "**hi** @bob",
+		},
+		{
+			name:     "negative offset ignored",
+			text:     "abc",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityBold{Offset: -1, Length: 2}},
+			want:     "abc",
+		},
+		{
+			name:     "zero length ignored",
+			text:     "abc",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityBold{Offset: 0, Length: 0}},
+			want:     "abc",
+		},
+		{
+			name:     "past end ignored",
+			text:     "abc",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityBold{Offset: 2, Length: 5}},
+			want:     "abc",
+		},
+		{
+			name:     "start past end ignored",
+			text:     "abc",
+			entities: []tg.MessageEntityClass{&tg.MessageEntityBold{Offset: 10, Length: 1}},
+			want:     "abc",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := Entities(tt.text, tt.entities)
+			if got != tt.want {
+				t.Fatalf("Entities(%q, %#v) = %q, want %q", tt.text, tt.entities, got, tt.want)
+			}
+		})
+	}
+}

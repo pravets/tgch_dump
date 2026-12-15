@@ -45,7 +45,7 @@ func Entities(text string, entities []tg.MessageEntityClass) string {
 			continue
 		}
 		startB, endB := u16ToByte[off], u16ToByte[off+ln]
-		open, close := entityMarkup(text[startB:endB], e)
+		open, close := entityMarkup(e)
 		if open != "" {
 			markers = append(markers, marker{startB, 1, open})
 		}
@@ -102,12 +102,16 @@ func entityRange(e tg.MessageEntityClass) (int, int) {
 		return v.Offset, v.Length
 	case *tg.MessageEntityBlockquote:
 		return v.Offset, v.Length
+	case *tg.MessageEntityMention:
+		return v.Offset, v.Length
+	case *tg.MessageEntityMentionName:
+		return v.Offset, v.Length
 	default:
 		return 0, 0
 	}
 }
 
-func entityMarkup(slice string, e tg.MessageEntityClass) (open, close string) {
+func entityMarkup(e tg.MessageEntityClass) (open, close string) {
 	switch v := e.(type) {
 	case *tg.MessageEntityBold:
 		return "**", "**"
@@ -129,6 +133,10 @@ func entityMarkup(slice string, e tg.MessageEntityClass) (open, close string) {
 		return "", " <!-- custom_emoji document_id=" + strconv.FormatInt(v.DocumentID, 10) + " -->"
 	case *tg.MessageEntityBlockquote:
 		return "\n> ", "\n"
+	case *tg.MessageEntityMention, *tg.MessageEntityMentionName:
+		// Mention text already contains the display form (@username / name);
+		// keep it as-is without adding markup.
+		return "", ""
 	default:
 		return "", ""
 	}

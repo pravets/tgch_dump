@@ -2,12 +2,12 @@ package fetch
 
 import (
 	"context"
+	"log/slog"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/gotd/td/tg"
-
-	"github.com/pravets/tgch_dump/internal/store"
 )
 
 type Watched struct {
@@ -27,12 +27,43 @@ func ChannelIDOf(m *tg.Message) (int64, bool) {
 	return p.ChannelID, true
 }
 
+// Daemon routes live updates and periodic rescans to per-channel Fetcher
+// operations.
+//
+// Watched must be populated before RegisterHandlers/RunRescanLoop are started;
+// after that it is treated as read-only (reads are still guarded by mu).
 type Daemon struct {
 	Fetcher  *Fetcher
 	Watched  map[int64]Watched // channel id -> watcher
 	Interval time.Duration
 
-	mu sync.Mutex
+	mu    sync.Mutex // guards Watched reads and locks map
+	locks map[string]*sync.Mutex
+}
+
+// watcher returns the watcher registered for a channel.
+func (d *Daemon) watcher(channelID int64) (Watched, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	w, ok := d.Watched[channelID]
+	return w, ok
+}
+
+// channelLock returns the mutex serializing fetches for a slug. Different
+// channels use independent locks so a network-bound Sync/Rescan on one channel
+// never stalls live updates on another.
+func (d *Daemon) channelLock(slug string) *sync.Mutex {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.locks == nil {
+		d.locks = map[string]*sync.Mutex{}
+	}
+	l := d.locks[slug]
+	if l == nil {
+		l = &sync.Mutex{}
+		d.locks[slug] = l
+	}
+	return l
 }
 
 // RegisterHandlers wires new/edit/delete updates into the fetcher.
@@ -50,19 +81,29 @@ func (d *Daemon) RegisterHandlers(disp *tg.UpdateDispatcher) {
 		return nil
 	})
 	disp.OnDeleteChannelMessages(func(ctx context.Context, e tg.Entities, upd *tg.UpdateDeleteChannelMessages) error {
-		w, ok := d.Watched[upd.ChannelID]
-		if !ok {
-			return nil
-		}
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		for _, id := range upd.Messages {
-			if err := d.Fetcher.Store.MarkDeleted(w.Slug, id); err != nil {
-				return err
-			}
-		}
-		return nil
+		return d.onDelete(upd.ChannelID, upd.Messages)
 	})
+}
+
+// onDelete marks deleted message IDs locally. IDs that were never dumped are
+// skipped so one missing post does not abort the rest of the batch.
+func (d *Daemon) onDelete(channelID int64, ids []int) error {
+	w, ok := d.watcher(channelID)
+	if !ok {
+		return nil
+	}
+	l := d.channelLock(w.Slug)
+	l.Lock()
+	defer l.Unlock()
+	for _, id := range ids {
+		if err := d.Fetcher.Store.MarkDeleted(w.Slug, id); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // HandleMessage processes a single non-album message as its own post and
@@ -90,12 +131,13 @@ func (d *Daemon) onMessage(ctx context.Context, m *tg.Message) error {
 	if !ok {
 		return nil
 	}
-	w, ok := d.Watched[cid]
+	w, ok := d.watcher(cid)
 	if !ok {
 		return nil
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	l := d.channelLock(w.Slug)
+	l.Lock()
+	defer l.Unlock()
 	if groupedID(m) != 0 {
 		// Album member: never write a per-message post under a wrong ID;
 		// re-sync the channel so the whole album is fetched and grouped.
@@ -123,11 +165,19 @@ func (d *Daemon) RunRescanLoop(ctx context.Context, window int) {
 }
 
 func (d *Daemon) RescanAll(ctx context.Context, window int) {
+	d.mu.Lock()
+	watched := make([]Watched, 0, len(d.Watched))
 	for _, w := range d.Watched {
-		d.mu.Lock()
-		_, _ = d.Fetcher.Rescan(ctx, w.Slug, w.Peer, window)
-		d.mu.Unlock()
+		watched = append(watched, w)
+	}
+	d.mu.Unlock()
+	for _, w := range watched {
+		l := d.channelLock(w.Slug)
+		l.Lock()
+		_, err := d.Fetcher.Rescan(ctx, w.Slug, w.Peer, window)
+		l.Unlock()
+		if err != nil {
+			slog.Warn("rescan failed", "slug", w.Slug, "err", err)
+		}
 	}
 }
-
-var _ = store.SchemaVersion

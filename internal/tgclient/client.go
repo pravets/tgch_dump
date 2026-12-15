@@ -49,19 +49,19 @@ func Open(ctx context.Context, o Options) (*user.User, error) {
 		Client:  telegramClientOptions(),
 	}
 	var codeFn auth.CodeAuthenticator = auth.CodeAuthenticatorFunc(func(ctx context.Context, sentCode *tg.AuthSentCode) (string, error) {
-		return prompt("code: ")
+		return prompt(ctx, "code: ")
 	})
 	if o.Login {
 		if phone == "" {
 			var err error
-			if phone, err = prompt("phone: "); err != nil {
+			if phone, err = prompt(ctx, "phone: "); err != nil {
 				return nil, err
 			}
 		}
 		pass := o.Password
 		if pass == "" {
 			var err error
-			if pass, err = prompt("2fa password (empty if none): "); err != nil {
+			if pass, err = prompt(ctx, "2fa password (empty if none): "); err != nil {
 				return nil, err
 			}
 		}
@@ -89,11 +89,33 @@ func stdin() *bufio.Reader {
 	return stdinReader
 }
 
-func prompt(label string) (string, error) {
+// prompt reads a line from the shared stdin reader, aborting when ctx is
+// cancelled. On cancellation the blocked ReadString goroutine is left as-is
+// (stdin cannot be interrupted portably); the process is expected to exit or
+// the login flow to stop, so the reader is not reused concurrently.
+func prompt(ctx context.Context, label string) (string, error) {
+	return promptFrom(ctx, label, stdin())
+}
+
+// promptFrom is prompt with an explicit buffered reader, used by tests.
+func promptFrom(ctx context.Context, label string, r *bufio.Reader) (string, error) {
 	fmt.Fprint(os.Stderr, label)
-	line, err := stdin().ReadString('\n')
-	if err != nil {
-		return "", err
+	type readResult struct {
+		line string
+		err  error
 	}
-	return strings.TrimSpace(line), nil
+	ch := make(chan readResult, 1)
+	go func() {
+		line, err := r.ReadString('\n')
+		ch <- readResult{line: line, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		if res.err != nil {
+			return "", res.err
+		}
+		return strings.TrimSpace(res.line), nil
+	}
 }

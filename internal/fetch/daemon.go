@@ -43,6 +43,16 @@ type Daemon struct {
 
 	mu    sync.Mutex // guards Watched reads and locks map
 	locks map[string]*sync.Mutex
+
+	bufMu     sync.Mutex // guards buffering flag and pending updates
+	buffering bool
+	pending   []bufferedUpdate
+}
+
+type bufferedUpdate struct {
+	msg       *tg.Message
+	deleteCID int64
+	deleteIDs []int
 }
 
 // watcher returns the watcher registered for a channel.
@@ -95,6 +105,77 @@ func (d *Daemon) RegisterHandlers(disp *tg.UpdateDispatcher) {
 // remain. IDs that were never dumped are skipped so one missing post does not
 // abort the rest of the batch.
 func (d *Daemon) onDelete(channelID int64, ids []int) error {
+	if d.bufferDelete(channelID, ids) {
+		return nil
+	}
+	return d.processDelete(channelID, ids)
+}
+
+// BeginInitialSync enables buffering of live updates. Handlers should be
+// registered after this call so updates arriving during the initial backfill
+// are queued instead of racing with Sync.
+func (d *Daemon) BeginInitialSync() {
+	d.bufMu.Lock()
+	d.buffering = true
+	d.pending = nil
+	d.bufMu.Unlock()
+}
+
+// EndInitialSync stops buffering and processes queued updates sequentially in
+// arrival order. Updates arriving after buffering is disabled are handled
+// directly by the handlers.
+func (d *Daemon) EndInitialSync(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.bufMu.Lock()
+	d.buffering = false
+	pending := d.pending
+	d.pending = nil
+	d.bufMu.Unlock()
+
+	var firstErr error
+	for _, u := range pending {
+		var err error
+		if u.msg != nil {
+			err = d.processMessage(ctx, u.msg)
+		} else {
+			err = d.processDelete(u.deleteCID, u.deleteIDs)
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (d *Daemon) bufferMessage(m *tg.Message) bool {
+	d.bufMu.Lock()
+	defer d.bufMu.Unlock()
+	if !d.buffering {
+		return false
+	}
+	d.pending = append(d.pending, bufferedUpdate{msg: m})
+	return true
+}
+
+func (d *Daemon) bufferDelete(channelID int64, ids []int) bool {
+	d.bufMu.Lock()
+	defer d.bufMu.Unlock()
+	if !d.buffering {
+		return false
+	}
+	copied := append([]int(nil), ids...)
+	d.pending = append(d.pending, bufferedUpdate{deleteCID: channelID, deleteIDs: copied})
+	return true
+}
+
+// processDelete marks deleted message IDs locally. Single posts are marked deleted
+// as before. For album members the owning post is rewritten from the surviving
+// album messages, and the whole album is marked deleted only when no members
+// remain. IDs that were never dumped are skipped so one missing post does not
+// abort the rest of the batch.
+func (d *Daemon) processDelete(channelID int64, ids []int) error {
 	w, ok := d.watcher(channelID)
 	if !ok {
 		return nil
@@ -171,35 +252,7 @@ func isAlbumMember(p model.Post, id int) bool {
 // stored directly under that ID (single or canonical album post) or an album
 // post whose AlbumIDs contain it.
 func (d *Daemon) findOwningPost(slug string, id int) (model.Post, bool) {
-	if d.Fetcher.Store.Exists(slug, id) {
-		if p, _, err := d.Fetcher.Store.ReadPost(slug, id); err == nil {
-			if isAlbumMember(p, id) || p.AlbumIDs == nil {
-				return p, true
-			}
-		}
-	}
-	ids, err := d.Fetcher.Store.IDs(slug)
-	if err != nil {
-		return model.Post{}, false
-	}
-	for _, pid := range ids {
-		if pid == id {
-			continue
-		}
-		p, _, err := d.Fetcher.Store.ReadPost(slug, pid)
-		if err != nil || p.Deleted {
-			continue
-		}
-		if isAlbumMember(p, id) {
-			return p, true
-		}
-	}
-	if d.Fetcher.Store.Exists(slug, id) {
-		if p, _, err := d.Fetcher.Store.ReadPost(slug, id); err == nil {
-			return p, true
-		}
-	}
-	return model.Post{}, false
+	return findOwningPostIn(d.Fetcher.Store, slug, id)
 }
 
 // rewriteAlbumAfterDelete re-fetches the surviving album messages and rewrites
@@ -211,7 +264,7 @@ func (d *Daemon) rewriteAlbumAfterDelete(w Watched, owner model.Post, survivors 
 		// still-partially-existing album.
 		return nil
 	}
-	msgs, err := d.Fetcher.fetchAlbumMessages(w.Peer, owner.AlbumIDs, survivors)
+	msgs, err := d.Fetcher.fetchAlbumMessages(context.Background(), w.Peer, owner.AlbumIDs, survivors)
 	if err != nil {
 		return err
 	}
@@ -243,7 +296,7 @@ func (d *Daemon) rewriteAlbumAfterDelete(w Watched, owner model.Post, survivors 
 
 // fetchAlbumMessages fetches recent history and returns the messages whose IDs
 // are in survivors (and which belong to the album's GroupedID).
-func (f *Fetcher) fetchAlbumMessages(ip tg.InputPeerClass, albumIDs, survivors []int) ([]*tg.Message, error) {
+func (f *Fetcher) fetchAlbumMessages(ctx context.Context, ip tg.InputPeerClass, albumIDs, survivors []int) ([]*tg.Message, error) {
 	if len(survivors) == 0 {
 		return nil, nil
 	}
@@ -272,7 +325,7 @@ func (f *Fetcher) fetchAlbumMessages(ip tg.InputPeerClass, albumIDs, survivors [
 		if limit > 100 {
 			limit = 100
 		}
-		resp, err := f.getHistory(context.Background(), &tg.MessagesGetHistoryRequest{
+		resp, err := f.getHistory(ctx, &tg.MessagesGetHistoryRequest{
 			Peer:     ip,
 			OffsetID: offsetID,
 			Limit:    limit,
@@ -322,6 +375,13 @@ func (f *Fetcher) HandleMessage(ctx context.Context, slug string, m *tg.Message)
 }
 
 func (d *Daemon) onMessage(ctx context.Context, m *tg.Message) error {
+	if d.bufferMessage(m) {
+		return nil
+	}
+	return d.processMessage(ctx, m)
+}
+
+func (d *Daemon) processMessage(ctx context.Context, m *tg.Message) error {
 	if m == nil || !m.Post {
 		return nil // skip service-adjacent / non-post messages
 	}
@@ -337,9 +397,17 @@ func (d *Daemon) onMessage(ctx context.Context, m *tg.Message) error {
 	l.Lock()
 	defer l.Unlock()
 	if groupedID(m) != 0 {
-		// Album member: never write a per-message post under a wrong ID;
-		// re-sync the channel so the whole album is fetched and grouped.
-		_, err := d.Fetcher.Sync(ctx, w.Slug, w.Peer, 0)
+		// Album member edit: rewrite the stored canonical album post by ID
+		// without being limited by the channel watermark. If the album is
+		// not stored yet (new album), fall back to a channel Sync.
+		handled, err := d.Fetcher.ProcessAlbumUpdate(ctx, w.Slug, w.Peer, m)
+		if err != nil {
+			return err
+		}
+		if handled {
+			return nil
+		}
+		_, err = d.Fetcher.Sync(ctx, w.Slug, w.Peer, 0)
 		return err
 	}
 	existed := d.Fetcher.Store.Exists(w.Slug, m.ID)

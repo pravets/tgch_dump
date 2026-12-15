@@ -103,6 +103,9 @@ func Run(cfg Config) error {
 		if err != nil {
 			return err
 		}
+		if err := checkChannelIdentity(&cs, ch); err != nil {
+			return fmt.Errorf("%s: %w", slug, err)
+		}
 		if applyChannelMeta(&cs, ch) {
 			if err := st.SaveState(slug, cs); err != nil {
 				return err
@@ -129,17 +132,35 @@ func Run(cfg Config) error {
 		}
 		for _, t := range targets {
 			d.Watched[t.ch.ID] = fetch.Watched{Slug: t.slug, ChannelID: t.ch.ID, Peer: t.ch.Peer.InputPeer()}
+		}
+		// Buffer live updates while the initial backfill runs so nothing
+		// arriving during Sync is lost or advances the watermark early.
+		d.BeginInitialSync()
+		d.RegisterHandlers(&disp)
+		for _, t := range targets {
 			res, err := fetcher.Sync(ctx, t.slug, t.ch.Peer.InputPeer(), 0)
 			if err != nil {
 				return err
 			}
 			fmt.Printf("%s: initial added=%d updated=%d deleted=%d\n", t.slug, res.Added, res.Updated, res.Deleted)
 		}
-		d.RegisterHandlers(&disp)
+		if err := d.EndInitialSync(ctx); err != nil {
+			return err
+		}
 		go d.RunRescanLoop(ctx, cfg.Rescan)
 		return u.Wait(ctx)
 	}
 	return fmt.Errorf("unhandled command %s", cfg.Command)
+}
+
+// checkChannelIdentity refuses to mix archives when a username now resolves to
+// a different channel than the one recorded in the slug's state. It never
+// mutates state; the caller must abort before writing anything.
+func checkChannelIdentity(st *store.State, ch tgclient.Channel) error {
+	if st == nil || st.ChannelID == 0 || ch.ID == 0 || st.ChannelID == ch.ID {
+		return nil
+	}
+	return fmt.Errorf("channel identity mismatch: archive state belongs to channel id %d, but target resolved to channel id %d; refusing to mix archives (use a different --out or archive path)", st.ChannelID, ch.ID)
 }
 
 // applyChannelMeta fills channel identity fields in state when they are still

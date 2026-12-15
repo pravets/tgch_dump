@@ -2,6 +2,7 @@ package fetch
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"sync"
@@ -102,6 +103,7 @@ func (d *Daemon) onDelete(channelID int64, ids []int) error {
 			}
 			return err
 		}
+		d.Fetcher.Progress.Event(fmt.Sprintf("delete #%d", id))
 	}
 	return nil
 }
@@ -144,7 +146,16 @@ func (d *Daemon) onMessage(ctx context.Context, m *tg.Message) error {
 		_, err := d.Fetcher.Sync(ctx, w.Slug, w.Peer, 0)
 		return err
 	}
-	return d.Fetcher.HandleMessage(ctx, w.Slug, m)
+	existed := d.Fetcher.Store.Exists(w.Slug, m.ID)
+	if err := d.Fetcher.HandleMessage(ctx, w.Slug, m); err != nil {
+		return err
+	}
+	if existed {
+		d.Fetcher.Progress.Event(fmt.Sprintf("edit #%d", m.ID))
+	} else {
+		d.Fetcher.Progress.Event(fmt.Sprintf("new #%d", m.ID))
+	}
+	return nil
 }
 
 // RunRescanLoop periodically rescans each watched channel sequentially.

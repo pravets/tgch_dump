@@ -1,7 +1,9 @@
 package fetch
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -9,6 +11,7 @@ import (
 	"github.com/gotd/td/tg"
 
 	"github.com/pravets/tgch_dump/internal/model"
+	"github.com/pravets/tgch_dump/internal/progress"
 	"github.com/pravets/tgch_dump/internal/store"
 )
 
@@ -141,6 +144,64 @@ func TestDaemonDeleteSkipsMissingPost(t *testing.T) {
 	}
 	if !p.Deleted {
 		t.Fatal("existing post was not marked deleted")
+	}
+}
+
+func TestDaemonProgressEvents(t *testing.T) {
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	p := progress.New(progress.Options{Mode: "plain", Out: &buf, IsTTY: false})
+	f := &Fetcher{Store: s, Progress: p}
+	d := &Daemon{
+		Fetcher: f,
+		Watched: map[int64]Watched{
+			1: {Slug: "chan", ChannelID: 1, Peer: peer()},
+		},
+	}
+	m := &tg.Message{ID: 5, Message: "hello", Date: 5, Post: true, PeerID: &tg.PeerChannel{ChannelID: 1}}
+	if err := d.onMessage(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	m.Message = "hello edited"
+	if err := d.onMessage(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.onDelete(1, []int{5}); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{"new #5", "edit #5", "delete #5"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("daemon events missing %q: %q", want, out)
+		}
+	}
+}
+
+func TestDaemonProgressOffWritesNothing(t *testing.T) {
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	p := progress.New(progress.Options{Mode: "off", Out: &buf, IsTTY: true})
+	d := &Daemon{
+		Fetcher: &Fetcher{Store: s, Progress: p},
+		Watched: map[int64]Watched{
+			1: {Slug: "chan", ChannelID: 1, Peer: peer()},
+		},
+	}
+	m := &tg.Message{ID: 5, Message: "hello", Date: 5, Post: true, PeerID: &tg.PeerChannel{ChannelID: 1}}
+	if err := d.onMessage(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.onDelete(1, []int{5}); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("off mode wrote %q", buf.String())
 	}
 }
 

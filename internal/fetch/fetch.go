@@ -13,6 +13,7 @@ import (
 
 	"github.com/pravets/tgch_dump/internal/media"
 	"github.com/pravets/tgch_dump/internal/model"
+	"github.com/pravets/tgch_dump/internal/progress"
 	"github.com/pravets/tgch_dump/internal/render"
 	"github.com/pravets/tgch_dump/internal/store"
 	"github.com/pravets/tgch_dump/internal/tljson"
@@ -26,6 +27,8 @@ type SyncResult struct {
 	Added   int
 	Updated int
 	Deleted int
+	Media   int
+	Bytes   int64
 }
 
 type Fetcher struct {
@@ -33,6 +36,7 @@ type Fetcher struct {
 	Store     *store.Store
 	Media     media.Downloader
 	WithMedia bool
+	Progress  *progress.Progress
 
 	// RescanWindow is the number of trailing messages re-checked for edits
 	// and deletes after a Sync pass; <= 0 means 100.
@@ -86,6 +90,18 @@ func resultMessages(res tg.MessagesMessagesClass) []tg.MessageClass {
 		return v.Messages
 	}
 	return nil
+}
+
+// resultCount returns the server-reported total message count, or 0 when the
+// response variant does not carry one (messages.messages has no count field).
+func resultCount(res tg.MessagesMessagesClass) int {
+	switch v := res.(type) {
+	case *tg.MessagesChannelMessages:
+		return v.Count
+	case *tg.MessagesMessagesSlice:
+		return v.Count
+	}
+	return 0
 }
 
 func rawMessageID(r tg.MessageClass) int {
@@ -173,6 +189,28 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 	got := 0
 	var pending []*tg.Message
 
+	started := false
+	startProgress := func(resp tg.MessagesMessagesClass) {
+		if started {
+			return
+		}
+		started = true
+		var total int64
+		if limit > 0 {
+			total = int64(limit)
+		} else if count := int64(resultCount(resp)); count > 0 {
+			if watermark > 0 {
+				total = count - int64(len(st.Hashes))
+			} else {
+				total = count
+			}
+		}
+		if total < 0 {
+			total = 0
+		}
+		f.Progress.StartChannel(slug, total)
+	}
+
 	// flush processes a newest-first batch while keeping a trailing album run
 	// that may continue on the next page. When force is true all messages are
 	// processed.
@@ -197,6 +235,9 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 			}
 			res.Added += r.Added
 			res.Updated += r.Updated
+			res.Media += r.Media
+			res.Bytes += r.Bytes
+			f.Progress.SetCounters(int64(res.Added), int64(res.Updated), int64(res.Media), res.Bytes)
 			for _, m := range batch[:split] {
 				if m.ID > st.LastMessageID {
 					st.LastMessageID = m.ID
@@ -227,9 +268,16 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 		if err != nil {
 			return res, fmt.Errorf("get history offset %d: %w", offsetID, err)
 		}
+		startProgress(resp)
 		raw := resultMessages(resp)
 		if len(raw) == 0 {
 			break
+		}
+		for _, r := range raw {
+			if watermark > 0 && rawMessageID(r) <= watermark {
+				break
+			}
+			f.Progress.AddMessages(1)
 		}
 		msgs := toMessages(raw)
 		var fresh []*tg.Message
@@ -281,6 +329,7 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 		if err := f.Store.SaveState(slug, st); err != nil {
 			return res, err
 		}
+		f.Progress.FinishChannel(fmt.Sprintf("added=%d updated=%d deleted=%d", res.Added, res.Updated, res.Deleted))
 		return res, nil
 	}
 	st.LastScanUnix = time.Now().Unix()
@@ -298,7 +347,11 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 	res.Added += rr.Added
 	res.Updated += rr.Updated
 	res.Deleted += rr.Deleted
+	res.Media += rr.Media
+	res.Bytes += rr.Bytes
 	// new messages counted as Added, but edits pulled by rescan are Updated
+	f.Progress.SetCounters(int64(res.Added), int64(res.Updated), int64(res.Media), res.Bytes)
+	f.Progress.FinishChannel(fmt.Sprintf("added=%d updated=%d deleted=%d", res.Added, res.Updated, res.Deleted))
 	return res, nil
 }
 
@@ -326,6 +379,7 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 		// Empty history response (server glitch, empty channel, transient
 		// error): do not sweep — otherwise every known post would be
 		// marked deleted.
+		f.Progress.Event(fmt.Sprintf("rescan %s: updated=%d deleted=%d", slug, res.Updated, res.Deleted))
 		return res, nil
 	}
 	msgs := toMessages(rawMsgs)
@@ -372,6 +426,8 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 		}
 		res.Added += r.Added
 		res.Updated += r.Updated
+		res.Media += r.Media
+		res.Bytes += r.Bytes
 	}
 	// исчезнувшие посты в окне => deleted
 	oldest := rawLastID(rawMsgs)
@@ -403,6 +459,8 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 	if err := f.Store.SaveState(slug, st); err != nil {
 		return res, err
 	}
+	f.Progress.SetCounters(int64(res.Added), int64(res.Updated), int64(res.Media), res.Bytes)
+	f.Progress.Event(fmt.Sprintf("rescan %s: updated=%d deleted=%d", slug, res.Updated, res.Deleted))
 	return res, nil
 }
 
@@ -444,17 +502,29 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 		mediaFiles := map[int64]render.MediaFile{}
 		var mediaMeta []model.Media
 		if f.WithMedia && f.Media != nil {
+			dl := f.Media
+			if f.Progress != nil {
+				if pd, ok := f.Media.(media.ProgressDownloader); ok {
+					dl = pd.WithProgress(func(done, total int64) {
+						f.Progress.FileProgress(done)
+					})
+				}
+			}
 			for _, m := range u.msgs {
 				info, ok := media.Extract(m)
 				if !ok {
 					continue
 				}
-				rel, size, err := media.Save(ctx, f.Media, f.Store.ChannelDir(slug), u.id, info)
+				f.Progress.FileStart(info.Name, info.Size)
+				rel, size, err := media.Save(ctx, dl, f.Store.ChannelDir(slug), u.id, info)
+				f.Progress.FileDone()
 				if err != nil {
 					return res, fmt.Errorf("download media %d: %w", info.FileID, err)
 				}
 				mediaFiles[int64(m.ID)] = render.MediaFile{FileID: info.FileID, Kind: info.Kind, Rel: rel, MIME: info.MIME, Size: size}
 				mediaMeta = append(mediaMeta, model.Media{FileID: info.FileID, Type: info.Kind, File: rel2store(rel), MIME: info.MIME, Size: size})
+				res.Media++
+				res.Bytes += size
 			}
 		}
 		ref := func(kind string, id int64) (string, bool) {

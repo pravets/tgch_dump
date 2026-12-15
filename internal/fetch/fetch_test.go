@@ -1,6 +1,7 @@
 package fetch
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,18 +14,22 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
+	"github.com/pravets/tgch_dump/internal/media"
 	"github.com/pravets/tgch_dump/internal/model"
+	"github.com/pravets/tgch_dump/internal/progress"
 	"github.com/pravets/tgch_dump/internal/store"
 )
 
 type fakeAPI struct {
-	msgs     []*tg.Message // newest-first, like Telegram
-	items    []tg.MessageClass
-	pages    [][]tg.MessageClass
-	requests []*tg.MessagesGetHistoryRequest
-	floods   []error
-	calls    int
-	onCall   func(call int)
+	msgs            []*tg.Message // newest-first, like Telegram
+	items           []tg.MessageClass
+	pages           [][]tg.MessageClass
+	requests        []*tg.MessagesGetHistoryRequest
+	floods          []error
+	calls           int
+	onCall          func(call int)
+	count           int
+	channelMessages bool
 }
 
 func (f *fakeAPI) MessagesGetHistory(ctx context.Context, req *tg.MessagesGetHistoryRequest) (tg.MessagesMessagesClass, error) {
@@ -65,6 +70,12 @@ func (f *fakeAPI) MessagesGetHistory(ctx context.Context, req *tg.MessagesGetHis
 		if req.Limit > 0 && len(out) >= req.Limit {
 			break
 		}
+	}
+	if f.channelMessages {
+		return &tg.MessagesChannelMessages{Messages: out, Count: f.count}, nil
+	}
+	if f.count > 0 {
+		return &tg.MessagesMessagesSlice{Messages: out, Count: f.count}, nil
 	}
 	return &tg.MessagesMessages{Messages: out}, nil
 }
@@ -721,6 +732,154 @@ func TestSyncHonorsRescanWindow(t *testing.T) {
 	last := api.requests[len(api.requests)-1]
 	if last.Limit != 1 {
 		t.Fatalf("rescan request limit = %d, want 1", last.Limit)
+	}
+}
+
+func TestSyncProgressPlainAndOff(t *testing.T) {
+	// Plain mode reports channel start, final percentage/speed/ETA and summary.
+	s := mustStore(t)
+	api := &fakeAPI{
+		msgs:            []*tg.Message{msg(3, "three"), msg(2, "two"), msg(1, "one")},
+		count:           3,
+		channelMessages: true,
+	}
+	var buf bytes.Buffer
+	p := progress.New(progress.Options{Mode: "plain", Out: &buf, IsTTY: false})
+	f := &Fetcher{API: api, Store: s, Progress: p}
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 3 {
+		t.Fatalf("sync = %+v", res)
+	}
+	out := buf.String()
+	for _, want := range []string{"[chan] start: 0/3", "chan", "3/3 (100%)", "%", "msg/s", "ETA", "[chan] done:"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("plain progress output missing %q: %q", want, out)
+		}
+	}
+
+	// Off mode writes nothing.
+	s2 := mustStore(t)
+	api2 := &fakeAPI{msgs: []*tg.Message{msg(1, "one")}, count: 1}
+	var offBuf bytes.Buffer
+	pOff := progress.New(progress.Options{Mode: "off", Out: &offBuf, IsTTY: true})
+	f2 := &Fetcher{API: api2, Store: s2, Progress: pOff}
+	if _, err := f2.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if offBuf.Len() != 0 {
+		t.Fatalf("off mode wrote %q", offBuf.String())
+	}
+}
+
+func TestSyncProgressIncrementalTotalAndLimit(t *testing.T) {
+	s := mustStore(t)
+	api := &fakeAPI{msgs: []*tg.Message{msg(3, "three"), msg(2, "two"), msg(1, "one")}, count: 3}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	// Incremental: server count 4 minus 3 stored posts => total 1.
+	api.msgs = append([]*tg.Message{msg(4, "four")}, api.msgs...)
+	api.count = 4
+	var buf bytes.Buffer
+	p := progress.New(progress.Options{Mode: "plain", Out: &buf, IsTTY: false})
+	f.Progress = p
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if out := buf.String(); !strings.Contains(out, "[chan] start: 0/1") || !strings.Contains(out, "1/1 (100%)") {
+		t.Fatalf("incremental progress output = %q", out)
+	}
+
+	// A limited pass uses limit as total.
+	s2 := mustStore(t)
+	api2 := &fakeAPI{
+		msgs:  []*tg.Message{msg(3, "three"), msg(2, "two"), msg(1, "one")},
+		count: 3,
+	}
+	var limBuf bytes.Buffer
+	pLim := progress.New(progress.Options{Mode: "plain", Out: &limBuf, IsTTY: false})
+	f2 := &Fetcher{API: api2, Store: s2, Progress: pLim}
+	if _, err := f2.Sync(context.Background(), "chan", peer(), 2); err != nil {
+		t.Fatal(err)
+	}
+	if out := limBuf.String(); !strings.Contains(out, "[chan] start: 0/2") || !strings.Contains(out, "2/2 (100%)") {
+		t.Fatalf("limited progress output = %q", out)
+	}
+}
+
+func TestRescanProgressEvent(t *testing.T) {
+	s := mustStore(t)
+	api := &fakeAPI{msgs: []*tg.Message{msg(3, "three"), msg(2, "two"), msg(1, "one")}, count: 3}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	api.msgs[1].Message = "two edited"
+	api.msgs = api.msgs[:2]
+	var buf bytes.Buffer
+	f.Progress = progress.New(progress.Options{Mode: "plain", Out: &buf, IsTTY: false})
+	res, err := f.Rescan(context.Background(), "chan", peer(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Updated != 1 || res.Deleted != 1 {
+		t.Fatalf("rescan = %+v", res)
+	}
+	if out := buf.String(); !strings.Contains(out, "rescan chan: updated=1 deleted=1") {
+		t.Fatalf("rescan event missing: %q", out)
+	}
+}
+
+type fakeMediaDL struct {
+	calls         int
+	progressCalls int
+	onProgress    func(done, total int64)
+}
+
+func (d *fakeMediaDL) Download(ctx context.Context, loc tg.InputFileLocationClass, path string) error {
+	d.calls++
+	if d.onProgress != nil {
+		d.progressCalls++
+		d.onProgress(4, 4)
+	}
+	return os.WriteFile(path, []byte("data"), 0o644)
+}
+
+func (d *fakeMediaDL) WithProgress(fn func(done, total int64)) media.Downloader {
+	d.onProgress = fn
+	return d
+}
+
+func TestSyncMediaProgressCounters(t *testing.T) {
+	s := mustStore(t)
+	doc := &tg.Document{ID: 55, MimeType: "application/octet-stream", Size: 4, Date: 5, AccessHash: 7}
+	m := &tg.Message{
+		ID:      5,
+		Message: "with doc",
+		Date:    5,
+		Media:   &tg.MessageMediaDocument{Document: doc},
+	}
+	api := &fakeAPI{msgs: []*tg.Message{m}, count: 1}
+	dl := &fakeMediaDL{}
+	var buf bytes.Buffer
+	p := progress.New(progress.Options{Mode: "plain", Out: &buf, IsTTY: false})
+	f := &Fetcher{API: api, Store: s, Media: dl, WithMedia: true, Progress: p}
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dl.calls != 1 || dl.progressCalls != 1 {
+		t.Fatalf("media calls=%d progressCalls=%d", dl.calls, dl.progressCalls)
+	}
+	if res.Media != 1 || res.Bytes != 4 {
+		t.Fatalf("sync result = %+v", res)
+	}
+	if out := buf.String(); !strings.Contains(out, "media 1, 4 B") {
+		t.Fatalf("media counters missing from progress output: %q", out)
 	}
 }
 

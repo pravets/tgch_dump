@@ -125,7 +125,11 @@ func (p *Progress) StartChannel(slug string, total int64) {
 	case ModePlain:
 		fmt.Fprintf(p.out, "[%s] start: 0/%s\n", p.slug, totalLabel(p.total))
 	case ModeBar:
-		p.bar = progressbar.NewOptions64(p.total,
+		barTotal := p.total
+		if barTotal <= 0 {
+			barTotal = -1 // progressbar's unknown-length sentinel
+		}
+		p.bar = progressbar.NewOptions64(barTotal,
 			progressbar.OptionSetWriter(p.out),
 			progressbar.OptionSetDescription(p.barDescription()),
 			progressbar.OptionShowCount(),
@@ -155,7 +159,9 @@ func (p *Progress) AddMessages(n int64) {
 		}
 	case ModeBar:
 		if p.bar != nil {
-			_ = p.bar.Add64(n)
+			if err := p.bar.Add64(n); err != nil {
+				p.noteBarError(err)
+			}
 		}
 	}
 }
@@ -193,6 +199,14 @@ func (p *Progress) FileStart(name string, total int64) {
 		progressbar.OptionClearOnFinish(),
 	)
 	_ = p.fileBar.RenderBlank()
+}
+
+// noteBarError reports a progressbar error without interrupting the dump.
+func (p *Progress) noteBarError(err error) {
+	if err == nil {
+		return
+	}
+	fmt.Fprintf(p.out, "[%s] progress error: %v\n", p.slug, err)
 }
 
 // FileProgress updates the current per-file bar.
@@ -241,17 +255,25 @@ func (p *Progress) FinishChannel(summary string) {
 		p.writePlainStatus(p.now())
 	case ModeBar:
 		if p.fileBar != nil {
-			_ = p.fileBar.Finish()
+			if err := p.fileBar.Finish(); err != nil {
+				p.noteBarError(err)
+			}
 			_ = p.fileBar.Exit()
 			p.fileBar = nil
 		}
 		if p.bar != nil {
-			if p.total > 0 {
-				_ = p.bar.Finish()
-			} else {
-				_ = p.bar.Exit()
+			// Finish works for both known and unknown totals: it marks the
+			// bar finished so the unknown-length spinner goroutine exits.
+			if err := p.bar.Finish(); err != nil {
+				p.noteBarError(err)
 			}
+			_ = p.bar.Exit()
 			p.bar = nil
+		}
+		// Unknown totals have no completed progress frame; emit an explicit
+		// state/count line before the summary.
+		if p.total <= 0 {
+			p.writePlainStatus(p.now())
 		}
 	}
 	if summary != "" {

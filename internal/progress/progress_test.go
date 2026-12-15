@@ -2,10 +2,18 @@ package progress
 
 import (
 	"bytes"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
+
+var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
+
+func stripANSI(s string) string {
+	s = ansiRE.ReplaceAllString(s, "")
+	return strings.ReplaceAll(s, "\r", " ")
+}
 
 func TestOffWritesNothing(t *testing.T) {
 	var buf bytes.Buffer
@@ -202,14 +210,41 @@ func TestBarModeRendersProgressCountersAndEvents(t *testing.T) {
 }
 
 func TestBarUnknownTotal(t *testing.T) {
-	var buf bytes.Buffer
-	p := New(Options{Mode: "bar", Out: &buf, IsTTY: true})
-	p.StartChannel("ch", 0)
-	p.AddMessages(1)
-	p.FinishChannel("unknown")
-	p.Close()
-	if out := buf.String(); !strings.Contains(out, "ch") || !strings.Contains(out, "unknown") {
-		t.Fatalf("unexpected output: %q", out)
+	for _, total := range []int64{0, -5} {
+		t.Run(map[int64]string{0: "zero", -5: "negative"}[total], func(t *testing.T) {
+			var buf bytes.Buffer
+			p := New(Options{Mode: "bar", Out: &buf, IsTTY: true})
+			p.StartChannel("ch", total)
+			p.AddMessages(1)
+			p.AddMessages(1)
+			p.SetCounters(1, 2, 3, 4000)
+			p.FinishChannel("unknown")
+			p.Close()
+
+			out := stripANSI(buf.String())
+			for _, bad := range []string{"NaN", "progress error", "%!"} {
+				if strings.Contains(out, bad) {
+					t.Fatalf("unknown-total bar output contains %q: %q", bad, out)
+				}
+			}
+			// Indeterminate bar renders accumulated count as N/- and description.
+			if !strings.Contains(out, "2/-") {
+				t.Fatalf("message additions not reflected in bar: %q", out)
+			}
+			if !strings.Contains(out, "ch | +1 ~2 media 3 3.9 KB") {
+				t.Fatalf("description/counters missing: %q", out)
+			}
+			// Final state/count line and summary are emitted on finish.
+			if !strings.Contains(out, "[ch] 2/? (--%),") {
+				t.Fatalf("missing final state/count line: %q", out)
+			}
+			if !strings.Contains(out, "+1 ~2, media 3, 3.9 KB") {
+				t.Fatalf("missing final counters: %q", out)
+			}
+			if !strings.Contains(out, "[ch] done: unknown") {
+				t.Fatalf("missing summary: %q", out)
+			}
+		})
 	}
 }
 

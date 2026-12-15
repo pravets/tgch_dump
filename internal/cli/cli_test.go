@@ -23,6 +23,14 @@ func TestParseRequiresOut(t *testing.T) {
 	}
 }
 
+func TestRejectsFlagsAfterChannels(t *testing.T) {
+	t.Setenv("TG_APP_ID", "123")
+	t.Setenv("TG_APP_HASH", "abc")
+	if _, err := Parse([]string{"dump", "@a", "--limit", "5"}); err == nil {
+		t.Fatal("expected error for flags after channels")
+	}
+}
+
 func TestParseUnknownCommand(t *testing.T) {
 	if _, err := Parse([]string{"wat"}); err == nil {
 		t.Fatal("expected error for unknown command")

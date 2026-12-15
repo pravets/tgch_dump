@@ -48,6 +48,11 @@ func Parse(args []string) (Config, error) {
 		return cfg, err
 	}
 	cfg.Channels = fs.Args()
+	for _, a := range cfg.Channels {
+		if strings.HasPrefix(a, "-") {
+			return cfg, errors.New("flags must precede channels: " + a)
+		}
+	}
 	if cfg.Out == "" && cfg.Command != "login" {
 		return cfg, errors.New("--out is required")
 	}

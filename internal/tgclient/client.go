@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
@@ -76,9 +77,21 @@ func Open(ctx context.Context, o Options) (*user.User, error) {
 	return u, nil
 }
 
+// stdin is a single shared buffered reader so successive prompts do not
+// discard input already buffered from a pipe.
+var (
+	stdinOnce   sync.Once
+	stdinReader *bufio.Reader
+)
+
+func stdin() *bufio.Reader {
+	stdinOnce.Do(func() { stdinReader = bufio.NewReader(os.Stdin) })
+	return stdinReader
+}
+
 func prompt(label string) (string, error) {
 	fmt.Fprint(os.Stderr, label)
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	line, err := stdin().ReadString('\n')
 	if err != nil {
 		return "", err
 	}

@@ -73,10 +73,11 @@ func Run(cfg Config) error {
 	defer u.Close()
 
 	fetcher := &fetch.Fetcher{
-		API:       u.API(),
-		Store:     st,
-		Media:     media.GotdDownloader{DL: downloader.NewDownloader(), API: u.API()},
-		WithMedia: cfg.Media,
+		API:          u.API(),
+		Store:        st,
+		Media:        media.GotdDownloader{DL: downloader.NewDownloader(), API: u.API()},
+		WithMedia:    cfg.Media,
+		RescanWindow: cfg.Rescan,
 	}
 
 	type resolved struct {
@@ -91,8 +92,16 @@ func Run(cfg Config) error {
 		}
 		slug := tgclient.Slug(ch)
 		targets = append(targets, resolved{ch, slug})
-		if _, err := st.LoadState(slug); err != nil {
+		// Persist channel metadata (id/access_hash/username/title) on first
+		// sight; existing values are preserved on later runs.
+		cs, err := st.LoadState(slug)
+		if err != nil {
 			return err
+		}
+		if applyChannelMeta(&cs, ch) {
+			if err := st.SaveState(slug, cs); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -126,6 +135,30 @@ func Run(cfg Config) error {
 		return u.Wait(ctx)
 	}
 	return fmt.Errorf("unhandled command %s", cfg.Command)
+}
+
+// applyChannelMeta fills channel identity fields in state when they are still
+// zero/empty, leaving previously stored values untouched. It reports whether
+// state changed.
+func applyChannelMeta(st *store.State, ch tgclient.Channel) bool {
+	changed := false
+	if st.ChannelID == 0 && ch.ID != 0 {
+		st.ChannelID = ch.ID
+		changed = true
+	}
+	if st.AccessHash == 0 && ch.AccessHash != 0 {
+		st.AccessHash = ch.AccessHash
+		changed = true
+	}
+	if st.Username == "" && ch.Username != "" {
+		st.Username = ch.Username
+		changed = true
+	}
+	if st.Title == "" && ch.Title != "" {
+		st.Title = ch.Title
+		changed = true
+	}
+	return changed
 }
 
 func slugOf(s string) string {

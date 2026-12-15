@@ -73,11 +73,12 @@ func Save(ctx context.Context, d Downloader, channelDir string, postID int, info
 		return "", 0, err
 	}
 	if err := os.Rename(tmp, full); err != nil {
+		os.Remove(tmp)
 		return "", 0, err
 	}
 	st, err := os.Stat(full)
 	if err != nil {
-		return rel, 0, nil
+		return "", 0, err
 	}
 	return rel, st.Size(), nil
 }

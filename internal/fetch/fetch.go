@@ -34,6 +34,10 @@ type Fetcher struct {
 	Media     media.Downloader
 	WithMedia bool
 
+	// RescanWindow is the number of trailing messages re-checked for edits
+	// and deletes after a Sync pass; <= 0 means 100.
+	RescanWindow int
+
 	// sleep is used to wait out FLOOD_WAIT; tests may override it.
 	sleep func(ctx context.Context, d time.Duration) error
 }
@@ -153,7 +157,18 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 		return res, err
 	}
 	watermark := st.LastMessageID
-	saveState := func() error { return f.Store.SaveState(slug, st) }
+	limited := limit > 0
+	truncated := false
+	saveState := func() error {
+		if limited {
+			// A limit-truncated pass must never persist a new watermark,
+			// otherwise older history becomes unreachable.
+			st2 := st
+			st2.LastMessageID = watermark
+			return f.Store.SaveState(slug, st2)
+		}
+		return f.Store.SaveState(slug, st)
+	}
 	offsetID := 0
 	got := 0
 	var pending []*tg.Message
@@ -246,9 +261,10 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 		}
 		offsetID = lastID
 		if limit > 0 && got >= limit {
+			truncated = true
 			break
 		}
-		if err := f.Store.SaveState(slug, st); err != nil {
+		if err := saveState(); err != nil {
 			return res, err
 		}
 	}
@@ -257,11 +273,25 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 			return res, err
 		}
 	}
+	if truncated {
+		// Posts fetched by a limited pass are written idempotently, but the
+		// watermark stays put and the trailing rescan is skipped so a later
+		// full pass can still reach all older history.
+		st.LastMessageID = watermark
+		if err := f.Store.SaveState(slug, st); err != nil {
+			return res, err
+		}
+		return res, nil
+	}
 	st.LastScanUnix = time.Now().Unix()
 	if err := f.Store.SaveState(slug, st); err != nil {
 		return res, err
 	}
-	rr, err := f.Rescan(ctx, slug, ip, 100)
+	window := f.RescanWindow
+	if window <= 0 {
+		window = 100
+	}
+	rr, err := f.Rescan(ctx, slug, ip, window)
 	if err != nil {
 		return res, err
 	}
@@ -292,6 +322,12 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 		return res, fmt.Errorf("rescan history: %w", err)
 	}
 	rawMsgs := resultMessages(resp)
+	if len(rawMsgs) == 0 {
+		// Empty history response (server glitch, empty channel, transient
+		// error): do not sweep — otherwise every known post would be
+		// marked deleted.
+		return res, nil
+	}
 	msgs := toMessages(rawMsgs)
 	units := unitsOf(msgs)
 	seen := map[int]bool{}
@@ -323,7 +359,12 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 		}
 		sum := hash(raw)
 		if st.Hashes[fmt.Sprint(u.id)] == sum {
-			continue
+			// Content matches; only re-process a post previously marked
+			// deleted when the server has it again (revival).
+			p, _, rerr := f.Store.ReadPost(slug, u.id)
+			if rerr != nil || !p.Deleted {
+				continue
+			}
 		}
 		r, err := f.processUnit(ctx, slug, u.msgs, &st)
 		if err != nil {

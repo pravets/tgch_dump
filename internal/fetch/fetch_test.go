@@ -550,6 +550,180 @@ func TestRescanCompletenessCountsRawServiceMessages(t *testing.T) {
 	}
 }
 
+func TestRescanEmptyHistoryKeepsPosts(t *testing.T) {
+	s := mustStore(t)
+	api := &fakeAPI{msgs: []*tg.Message{msg(3, "three"), msg(2, "two"), msg(1, "one")}}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.LoadState("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Server returns zero raw messages (glitch/empty): nothing may be marked
+	// deleted and state must stay untouched.
+	api.msgs = nil
+	res, err := f.Rescan(context.Background(), "chan", peer(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res != (SyncResult{}) {
+		t.Fatalf("rescan = %+v", res)
+	}
+	for _, id := range []int{1, 2, 3} {
+		p, _, err := s.ReadPost("chan", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Deleted || strings.Contains(p.Body, "#deleted") {
+			t.Fatalf("post %d was wrongly marked deleted: %+v", id, p)
+		}
+	}
+	after, err := s.LoadState("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.LastMessageID != before.LastMessageID || len(after.Hashes) != len(before.Hashes) {
+		t.Fatalf("state changed: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestRescanRevivesDeletedPost(t *testing.T) {
+	s := mustStore(t)
+	api := &fakeAPI{msgs: []*tg.Message{msg(3, "three"), msg(2, "two"), msg(1, "one")}}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDeleted("chan", 2); err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := s.ReadPost("chan", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Deleted || !strings.Contains(p.Body, "#deleted") {
+		t.Fatalf("precondition: post 2 not marked deleted: %+v", p)
+	}
+
+	// Server still has the post with the same content: rescan must restore it.
+	res, err := f.Rescan(context.Background(), "chan", peer(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 0 || res.Updated != 1 || res.Deleted != 0 {
+		t.Fatalf("rescan = %+v", res)
+	}
+	p, _, err = s.ReadPost("chan", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Deleted || strings.Contains(p.Body, "#deleted") {
+		t.Fatalf("post 2 was not revived: %+v", p)
+	}
+	if !strings.Contains(p.Body, "two") {
+		t.Fatalf("post 2 body = %q", p.Body)
+	}
+}
+
+func TestSyncLimitDoesNotTruncateHistory(t *testing.T) {
+	s := mustStore(t)
+	msgs := make([]*tg.Message, 0, 150)
+	for id := 150; id >= 1; id-- {
+		msgs = append(msgs, msg(id, "m"))
+	}
+	api := &fakeAPI{msgs: msgs}
+	f := &Fetcher{API: api, Store: s}
+
+	res, err := f.Sync(context.Background(), "chan", peer(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 2 {
+		t.Fatalf("limited sync = %+v", res)
+	}
+	ids, err := s.IDs("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || ids[0] != 149 || ids[1] != 150 {
+		t.Fatalf("limited post ids = %v", ids)
+	}
+	st, err := s.LoadState("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastMessageID != 0 {
+		t.Fatalf("watermark advanced on limited pass: %d", st.LastMessageID)
+	}
+
+	// A following full sync must still reach all older history.
+	res, err = f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 148 || res.Updated != 2 || res.Deleted != 0 {
+		t.Fatalf("full sync after limited = %+v", res)
+	}
+	ids, err = s.IDs("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 150 {
+		t.Fatalf("post count = %d, want 150", len(ids))
+	}
+	st, err = s.LoadState("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastMessageID != 150 {
+		t.Fatalf("watermark = %d, want 150", st.LastMessageID)
+	}
+}
+
+func TestSyncHonorsRescanWindow(t *testing.T) {
+	s := mustStore(t)
+	m3, m2, m1 := msg(3, "three"), msg(2, "two"), msg(1, "one")
+	api := &fakeAPI{msgs: []*tg.Message{m3, m2, m1}}
+	f := &Fetcher{API: api, Store: s, RescanWindow: 1}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	// Edit both an old message (outside window=1) and the newest one.
+	m2.Message = "two edited"
+	m3.Message = "three edited"
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Updated != 1 || res.Added != 0 {
+		t.Fatalf("sync with rescan window 1 = %+v", res)
+	}
+	p3, _, err := s.ReadPost("chan", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p3.Body, "three edited") {
+		t.Fatalf("post 3 not updated: %q", p3.Body)
+	}
+	p2, _, err := s.ReadPost("chan", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(p2.Body, "two edited") {
+		t.Fatalf("post 2 updated outside rescan window: %q", p2.Body)
+	}
+	if len(api.requests) == 0 {
+		t.Fatal("no history requests recorded")
+	}
+	last := api.requests[len(api.requests)-1]
+	if last.Limit != 1 {
+		t.Fatalf("rescan request limit = %d, want 1", last.Limit)
+	}
+}
+
 func mustStore(t *testing.T) *store.Store {
 	t.Helper()
 	s, err := store.Open(t.TempDir())

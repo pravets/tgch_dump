@@ -1,6 +1,12 @@
 package cli
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/pravets/tgch_dump/internal/store"
+	"github.com/pravets/tgch_dump/internal/tgclient"
+)
 
 func TestParseDumpArgs(t *testing.T) {
 	t.Setenv("TG_APP_ID", "123")
@@ -26,8 +32,12 @@ func TestParseRequiresOut(t *testing.T) {
 func TestRejectsFlagsAfterChannels(t *testing.T) {
 	t.Setenv("TG_APP_ID", "123")
 	t.Setenv("TG_APP_HASH", "abc")
-	if _, err := Parse([]string{"dump", "@a", "--limit", "5"}); err == nil {
+	_, err := Parse([]string{"dump", "--out", "/tmp/arch", "@a", "--limit", "5"})
+	if err == nil {
 		t.Fatal("expected error for flags after channels")
+	}
+	if !strings.Contains(err.Error(), "flags must precede channels") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
@@ -74,5 +84,26 @@ func TestParseLoginRequiresSessionDir(t *testing.T) {
 	}
 	if cfg.SessionDir != "/tmp/arch/.session" {
 		t.Fatalf("expected session under --out, got %q", cfg.SessionDir)
+	}
+}
+
+func TestApplyChannelMetaFillsEmptyAndPreservesExisting(t *testing.T) {
+	var st store.State
+	ch := tgclient.Channel{ID: 42, AccessHash: 99, Username: "pravets_it", Title: "Pravets IT"}
+	if !applyChannelMeta(&st, ch) {
+		t.Fatal("expected state to change when fields were empty")
+	}
+	if st.ChannelID != 42 || st.AccessHash != 99 || st.Username != "pravets_it" || st.Title != "Pravets IT" {
+		t.Fatalf("state = %+v", st)
+	}
+
+	// Existing values must be preserved even if the channel now reports
+	// different values.
+	ch2 := tgclient.Channel{ID: 43, AccessHash: 100, Username: "renamed", Title: "New Title"}
+	if applyChannelMeta(&st, ch2) {
+		t.Fatalf("expected no change for populated state, got %+v", st)
+	}
+	if st.ChannelID != 42 || st.AccessHash != 99 || st.Username != "pravets_it" || st.Title != "Pravets IT" {
+		t.Fatalf("state overwritten: %+v", st)
 	}
 }

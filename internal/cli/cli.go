@@ -111,6 +111,12 @@ func Parse(args []string) (Config, error) {
 	if cfg.Command != "verify" && (cfg.AppID == 0 || cfg.AppHash == "") {
 		return cfg, errors.New("api_id/api_hash are required (--app-id/--app-hash or TG_APP_ID/TG_APP_HASH)")
 	}
+	cfg.Progress = strings.ToLower(strings.TrimSpace(cfg.Progress))
+	switch cfg.Progress {
+	case "auto", "bar", "plain", "off":
+	default:
+		return cfg, errors.New("invalid --progress mode: " + cfg.Progress + " (allowed: auto|bar|plain|off)")
+	}
 	return cfg, nil
 }
 

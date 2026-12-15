@@ -149,6 +149,65 @@ func TestParseExplicitMissingConfigErrors(t *testing.T) {
 	}
 }
 
+func TestParseProgressDefaultsFromConfigAndFlagOverride(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	os.WriteFile(cfgPath, []byte(`
+telegram: {api_id: 111, api_hash: "cfg"}
+out: /cfg/out
+channels: ["@fromcfg"]
+dump: {progress: bar}
+`), 0o600)
+	cfg, err := Parse([]string{"dump", "--config", cfgPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Progress != "bar" {
+		t.Fatalf("progress from config = %q, want bar", cfg.Progress)
+	}
+	cfg, err = Parse([]string{"dump", "--config", cfgPath, "--progress", "plain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Progress != "plain" {
+		t.Fatalf("progress flag override = %q, want plain", cfg.Progress)
+	}
+	// Default when nothing is configured is auto.
+	cfg, err = Parse([]string{"verify", "--out", "/tmp/a", "@ch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Progress != "auto" {
+		t.Fatalf("default progress = %q, want auto", cfg.Progress)
+	}
+}
+
+func TestParseProgressRejectsInvalid(t *testing.T) {
+	t.Setenv("TG_APP_ID", "123")
+	t.Setenv("TG_APP_HASH", "abc")
+	for _, val := range []string{"bogus", "", "bars"} {
+		_, err := Parse([]string{"dump", "--out", "/tmp/arch", "--progress", val, "@ch"})
+		if err == nil {
+			t.Fatalf("expected error for --progress %q", val)
+		}
+		if !strings.Contains(err.Error(), "progress") {
+			t.Fatalf("err for %q = %v", val, err)
+		}
+	}
+	// Invalid value coming from the config file must be rejected too.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	os.WriteFile(cfgPath, []byte(`
+telegram: {api_id: 111, api_hash: "cfg"}
+out: /cfg/out
+channels: ["@fromcfg"]
+dump: {progress: nope}
+`), 0o600)
+	if _, err := Parse([]string{"dump", "--config", cfgPath}); err == nil {
+		t.Fatal("expected error for invalid progress in config")
+	}
+}
+
 func TestApplyChannelMetaFillsEmptyAndPreservesExisting(t *testing.T) {
 	var st store.State
 	ch := tgclient.Channel{ID: 42, AccessHash: 99, Username: "pravets_it", Title: "Pravets IT"}

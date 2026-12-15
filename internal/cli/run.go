@@ -13,6 +13,7 @@ import (
 
 	"github.com/pravets/tgch_dump/internal/fetch"
 	"github.com/pravets/tgch_dump/internal/media"
+	"github.com/pravets/tgch_dump/internal/progress"
 	"github.com/pravets/tgch_dump/internal/store"
 	"github.com/pravets/tgch_dump/internal/tgclient"
 )
@@ -62,6 +63,9 @@ func Run(cfg Config) error {
 		return nil
 	}
 
+	prog := progress.New(progress.Options{Mode: cfg.Progress})
+	defer prog.Close()
+
 	disp := tg.NewUpdateDispatcher()
 	u, err := tgclient.Open(ctx, tgclient.Options{
 		AppID: cfg.AppID, AppHash: cfg.AppHash, SessionDir: cfg.SessionDir,
@@ -78,6 +82,7 @@ func Run(cfg Config) error {
 		Media:        media.GotdDownloader{DL: downloader.NewDownloader(), API: u.API()},
 		WithMedia:    cfg.Media,
 		RescanWindow: cfg.Rescan,
+		Progress:     prog,
 	}
 
 	type resolved struct {

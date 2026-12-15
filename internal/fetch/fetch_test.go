@@ -1,0 +1,276 @@
+package fetch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+
+	"github.com/pravets/tgch_dump/internal/store"
+)
+
+type fakeAPI struct {
+	msgs     []*tg.Message // newest-first, like Telegram
+	requests []*tg.MessagesGetHistoryRequest
+	floods   []error
+	calls    int
+}
+
+func (f *fakeAPI) MessagesGetHistory(ctx context.Context, req *tg.MessagesGetHistoryRequest) (tg.MessagesMessagesClass, error) {
+	f.calls++
+	if len(f.floods) > 0 {
+		err := f.floods[0]
+		f.floods = f.floods[1:]
+		return nil, err
+	}
+	f.requests = append(f.requests, req)
+	var out []tg.MessageClass
+	for _, m := range f.msgs {
+		if req.OffsetID > 0 && m.ID >= req.OffsetID {
+			continue
+		}
+		if req.MaxID > 0 && m.ID >= req.MaxID {
+			continue
+		}
+		if req.MinID > 0 && m.ID <= req.MinID {
+			continue
+		}
+		out = append(out, m)
+		if req.Limit > 0 && len(out) >= req.Limit {
+			break
+		}
+	}
+	return &tg.MessagesMessages{Messages: out}, nil
+}
+
+func msg(id int, text string) *tg.Message {
+	return &tg.Message{ID: id, Message: text, Date: id}
+}
+
+func peer() tg.InputPeerClass {
+	return &tg.InputPeerChannel{ChannelID: 1, AccessHash: 1}
+}
+
+func TestEncodeUnitIsJSONArray(t *testing.T) {
+	u := Group([]*tg.Message{msg(2, "b"), msg(1, "a")})
+	raw, err := encodeUnit(u[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var arr []map[string]any
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		t.Fatalf("not a JSON array: %v: %s", err, raw)
+	}
+	if len(arr) != 1 {
+		t.Fatalf("len = %d", len(arr))
+	}
+	if arr[0]["@type"] != "message" {
+		t.Fatalf("@type = %v", arr[0]["@type"])
+	}
+}
+
+func TestSyncFullThenIncremental(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := &fakeAPI{msgs: []*tg.Message{msg(3, "three"), msg(2, "two"), msg(1, "one")}}
+	f := &Fetcher{API: api, Store: s}
+
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res != (SyncResult{Added: 3}) {
+		t.Fatalf("first sync = %+v", res)
+	}
+	for _, id := range []int{1, 2, 3} {
+		if !s.Exists("chan", id) {
+			t.Fatalf("post %d missing", id)
+		}
+	}
+	p, _, err := s.ReadPost("chan", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p.Body, "two") {
+		t.Fatalf("body = %q", p.Body)
+	}
+	st, err := s.LoadState("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastMessageID != 3 || len(st.Hashes) != 3 {
+		t.Fatalf("state = %+v", st)
+	}
+
+	api.msgs = append([]*tg.Message{msg(4, "four")}, api.msgs...)
+	res, err = f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res != (SyncResult{Added: 1}) {
+		t.Fatalf("incremental sync = %+v", res)
+	}
+	st, _ = s.LoadState("chan")
+	if st.LastMessageID != 4 || len(st.Hashes) != 4 {
+		t.Fatalf("state after inc = %+v", st)
+	}
+	if !s.Exists("chan", 4) {
+		t.Fatal("post 4 missing")
+	}
+}
+
+func TestSyncAlbums(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := &fakeAPI{msgs: []*tg.Message{
+		{ID: 12, GroupedID: 9, Message: "c", Date: 12},
+		{ID: 11, GroupedID: 9, Message: "b", Date: 11},
+		{ID: 10, GroupedID: 9, Message: "a", Date: 10},
+		msg(9, "single"),
+	}}
+	f := &Fetcher{API: api, Store: s}
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res != (SyncResult{Added: 2}) {
+		t.Fatalf("sync = %+v", res)
+	}
+	if !s.Exists("chan", 10) || s.Exists("chan", 11) || s.Exists("chan", 12) {
+		ids, _ := s.IDs("chan")
+		t.Fatalf("ids = %v", ids)
+	}
+	p, _, err := s.ReadPost("chan", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.AlbumIDs) != 3 || p.AlbumIDs[0] != 10 || p.AlbumIDs[2] != 12 {
+		t.Fatalf("album ids = %v", p.AlbumIDs)
+	}
+}
+
+func TestRescanEditAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := &fakeAPI{msgs: []*tg.Message{msg(3, "three"), msg(2, "two"), msg(1, "one")}}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	api.msgs[1].Message = "two edited" // edit id 2
+	api.msgs = api.msgs[:2]            // delete id 1
+	res, err := f.Rescan(context.Background(), "chan", peer(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 0 || res.Updated != 1 || res.Deleted != 1 {
+		t.Fatalf("rescan = %+v", res)
+	}
+	p, _, err := s.ReadPost("chan", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p.Body, "two edited") {
+		t.Fatalf("post 2 body = %q", p.Body)
+	}
+	p1, _, err := s.ReadPost("chan", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p1.Deleted || !strings.Contains(p1.Body, "#deleted") {
+		t.Fatalf("post 1 = %+v", p1)
+	}
+
+	// Second rescan: nothing changed, deleted post isn't counted again.
+	res, err = f.Rescan(context.Background(), "chan", peer(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res != (SyncResult{}) {
+		t.Fatalf("second rescan = %+v", res)
+	}
+}
+
+func TestGetHistoryWaitsOutFloodWait(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := &fakeAPI{
+		msgs:   []*tg.Message{msg(1, "one")},
+		floods: []error{tgerr.New(420, "FLOOD_WAIT_7")},
+	}
+	f := &Fetcher{API: api, Store: s}
+	var waits []time.Duration
+	stateSavedBeforeSleep := false
+	f.sleep = func(ctx context.Context, d time.Duration) error {
+		if _, err := os.Stat(filepath.Join(s.ChannelDir("chan"), "state.json")); err == nil {
+			stateSavedBeforeSleep = true
+		}
+		waits = append(waits, d)
+		return nil
+	}
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 1 {
+		t.Fatalf("sync = %+v", res)
+	}
+	if len(waits) != 1 || waits[0] != 7*time.Second {
+		t.Fatalf("waits = %v", waits)
+	}
+	if !stateSavedBeforeSleep {
+		t.Fatal("state was not saved before sleeping on FLOOD_WAIT")
+	}
+}
+
+func TestGetHistoryNonFloodErrorNotRetried(t *testing.T) {
+	api := &fakeAPI{floods: []error{errors.New("boom")}}
+	f := &Fetcher{API: api, Store: mustStore(t)}
+	slept := false
+	f.sleep = func(context.Context, time.Duration) error { slept = true; return nil }
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("err = %v", err)
+	}
+	if slept {
+		t.Fatal("slept on a non-flood error")
+	}
+}
+
+func TestGetHistoryFloodWaitHonorsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	api := &fakeAPI{floods: []error{tgerr.New(420, "FLOOD_WAIT_1")}}
+	f := &Fetcher{API: api, Store: mustStore(t)}
+	if _, err := f.Sync(ctx, "chan", peer(), 0); err == nil {
+		t.Fatal("expected context error")
+	}
+}
+
+func mustStore(t *testing.T) *store.Store {
+	t.Helper()
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}

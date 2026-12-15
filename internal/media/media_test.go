@@ -139,6 +139,25 @@ func TestGotdDownloaderWithProgress(t *testing.T) {
 	}
 }
 
+func TestExtractNilMediaDoesNotPanic(t *testing.T) {
+	cases := []*tg.Message{
+		{ID: 1, Media: &tg.MessageMediaPhoto{}},
+		{ID: 2, Media: &tg.MessageMediaDocument{}},
+		{ID: 3, Media: nil},
+		{ID: 4, Media: (*tg.MessageMediaPhoto)(nil)},
+		{ID: 5, Media: (*tg.MessageMediaDocument)(nil)},
+	}
+	for _, m := range cases {
+		info, ok := Extract(m)
+		if ok || info != (Info{}) {
+			t.Fatalf("msg %d: got %+v ok=%v, want zero/false", m.ID, info, ok)
+		}
+	}
+	if _, ok := Extract(nil); ok {
+		t.Fatal("nil message must return false")
+	}
+}
+
 func TestExtractSize(t *testing.T) {
 	doc := &tg.Document{ID: 10, MimeType: "application/octet-stream", Size: 1234, Date: 1, AccessHash: 2}
 	info, ok := Extract(&tg.Message{ID: 1, Media: &tg.MessageMediaDocument{Document: doc}})

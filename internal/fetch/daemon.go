@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/gotd/td/tg"
+
+	"github.com/pravets/tgch_dump/internal/model"
 )
 
 type Watched struct {
@@ -86,8 +89,11 @@ func (d *Daemon) RegisterHandlers(disp *tg.UpdateDispatcher) {
 	})
 }
 
-// onDelete marks deleted message IDs locally. IDs that were never dumped are
-// skipped so one missing post does not abort the rest of the batch.
+// onDelete marks deleted message IDs locally. Single posts are marked deleted
+// as before. For album members the owning post is rewritten from the surviving
+// album messages, and the whole album is marked deleted only when no members
+// remain. IDs that were never dumped are skipped so one missing post does not
+// abort the rest of the batch.
 func (d *Daemon) onDelete(channelID int64, ids []int) error {
 	w, ok := d.watcher(channelID)
 	if !ok {
@@ -96,16 +102,205 @@ func (d *Daemon) onDelete(channelID int64, ids []int) error {
 	l := d.channelLock(w.Slug)
 	l.Lock()
 	defer l.Unlock()
+	deletedSet := make(map[int]bool, len(ids))
 	for _, id := range ids {
-		if err := d.Fetcher.Store.MarkDeleted(w.Slug, id); err != nil {
-			if os.IsNotExist(err) {
-				continue
+		deletedSet[id] = true
+	}
+	processed := map[int]bool{}
+	for _, id := range ids {
+		if processed[id] {
+			continue
+		}
+		owner, found := d.findOwningPost(w.Slug, id)
+		if !found {
+			continue // ID was never dumped locally.
+		}
+		processed[id] = true
+		if !isAlbumMember(owner, id) {
+			if err := d.Fetcher.Store.MarkDeleted(w.Slug, owner.ID); err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return err
 			}
+			d.Fetcher.Progress.EventFor(w.Slug, fmt.Sprintf("delete #%d", owner.ID))
+			continue
+		}
+		if processed[owner.ID] && owner.ID != id {
+			// Another member of this album was already handled in this batch.
+			continue
+		}
+		processed[owner.ID] = true
+		survivors := make([]int, 0, len(owner.AlbumIDs))
+		for _, mid := range owner.AlbumIDs {
+			if !deletedSet[mid] {
+				survivors = append(survivors, mid)
+			}
+		}
+		if len(survivors) == 0 {
+			if err := d.Fetcher.Store.MarkDeleted(w.Slug, owner.ID); err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return err
+			}
+			d.Fetcher.Progress.EventFor(w.Slug, fmt.Sprintf("delete #%d", owner.ID))
+			continue
+		}
+		if err := d.rewriteAlbumAfterDelete(w, owner, survivors); err != nil {
 			return err
 		}
 		d.Fetcher.Progress.EventFor(w.Slug, fmt.Sprintf("delete #%d", id))
 	}
 	return nil
+}
+
+func isAlbumMember(p model.Post, id int) bool {
+	if len(p.AlbumIDs) == 0 {
+		return false
+	}
+	for _, mid := range p.AlbumIDs {
+		if mid == id {
+			return true
+		}
+	}
+	return false
+}
+
+// findOwningPost returns the stored post owning a message ID: either a post
+// stored directly under that ID (single or canonical album post) or an album
+// post whose AlbumIDs contain it.
+func (d *Daemon) findOwningPost(slug string, id int) (model.Post, bool) {
+	if d.Fetcher.Store.Exists(slug, id) {
+		if p, _, err := d.Fetcher.Store.ReadPost(slug, id); err == nil {
+			if isAlbumMember(p, id) || p.AlbumIDs == nil {
+				return p, true
+			}
+		}
+	}
+	ids, err := d.Fetcher.Store.IDs(slug)
+	if err != nil {
+		return model.Post{}, false
+	}
+	for _, pid := range ids {
+		if pid == id {
+			continue
+		}
+		p, _, err := d.Fetcher.Store.ReadPost(slug, pid)
+		if err != nil || p.Deleted {
+			continue
+		}
+		if isAlbumMember(p, id) {
+			return p, true
+		}
+	}
+	if d.Fetcher.Store.Exists(slug, id) {
+		if p, _, err := d.Fetcher.Store.ReadPost(slug, id); err == nil {
+			return p, true
+		}
+	}
+	return model.Post{}, false
+}
+
+// rewriteAlbumAfterDelete re-fetches the surviving album messages and rewrites
+// the canonical album post under the lowest surviving ID. The old post file is
+// removed (media files are retained on disk).
+func (d *Daemon) rewriteAlbumAfterDelete(w Watched, owner model.Post, survivors []int) error {
+	if d.Fetcher.API == nil {
+		// No API available: keep the existing post rather than deleting a
+		// still-partially-existing album.
+		return nil
+	}
+	msgs, err := d.Fetcher.fetchAlbumMessages(w.Peer, owner.AlbumIDs, survivors)
+	if err != nil {
+		return err
+	}
+	if len(msgs) == 0 {
+		// Could not recover any surviving message; do not delete the album.
+		return nil
+	}
+	st, err := d.Fetcher.Store.LoadState(w.Slug)
+	if err != nil {
+		return err
+	}
+	if _, err := d.Fetcher.processUnit(context.Background(), w.Slug, msgs, &st); err != nil {
+		return err
+	}
+	newID := msgs[0].ID
+	for _, m := range msgs {
+		if m.ID < newID {
+			newID = m.ID
+		}
+	}
+	if newID != owner.ID {
+		delete(st.Hashes, fmt.Sprint(owner.ID))
+		if err := d.Fetcher.Store.RemovePost(w.Slug, owner.ID); err != nil {
+			return err
+		}
+	}
+	return d.Fetcher.Store.SaveState(w.Slug, st)
+}
+
+// fetchAlbumMessages fetches recent history and returns the messages whose IDs
+// are in survivors (and which belong to the album's GroupedID).
+func (f *Fetcher) fetchAlbumMessages(ip tg.InputPeerClass, albumIDs, survivors []int) ([]*tg.Message, error) {
+	if len(survivors) == 0 {
+		return nil, nil
+	}
+	want := make(map[int]bool, len(survivors))
+	for _, id := range survivors {
+		want[id] = true
+	}
+	maxID := 0
+	for _, id := range albumIDs {
+		if id > maxID {
+			maxID = id
+		}
+	}
+	for _, id := range survivors {
+		if id > maxID {
+			maxID = id
+		}
+	}
+	var out []*tg.Message
+	offsetID := maxID + 1
+	for len(out) < len(survivors) {
+		limit := len(survivors) + 10
+		if limit < 20 {
+			limit = 20
+		}
+		if limit > 100 {
+			limit = 100
+		}
+		resp, err := f.getHistory(context.Background(), &tg.MessagesGetHistoryRequest{
+			Peer:     ip,
+			OffsetID: offsetID,
+			Limit:    limit,
+		}, nil)
+		if err != nil {
+			return nil, err
+		}
+		page := toMessages(resultMessages(resp))
+		if len(page) == 0 {
+			break
+		}
+		lastID := 0
+		for _, m := range page {
+			if want[m.ID] {
+				out = append(out, m)
+				delete(want, m.ID)
+			}
+			if lastID == 0 || m.ID < lastID {
+				lastID = m.ID
+			}
+		}
+		if lastID == 0 || lastID == offsetID {
+			break
+		}
+		offsetID = lastID
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
 }
 
 // HandleMessage processes a single non-album message as its own post and

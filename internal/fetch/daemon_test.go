@@ -3,6 +3,8 @@ package fetch
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -202,6 +204,127 @@ func TestDaemonProgressOffWritesNothing(t *testing.T) {
 	}
 	if buf.Len() != 0 {
 		t.Fatalf("off mode wrote %q", buf.String())
+	}
+}
+
+func TestDaemonDeleteAlbumMemberKeepsSurvivors(t *testing.T) {
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m12 := &tg.Message{ID: 12, GroupedID: 9, Message: "c", Date: 12, Post: true, PeerID: &tg.PeerChannel{ChannelID: 1}}
+	m11 := &tg.Message{ID: 11, GroupedID: 9, Message: "b", Date: 11, Post: true, PeerID: &tg.PeerChannel{ChannelID: 1}}
+	m10 := &tg.Message{ID: 10, GroupedID: 9, Message: "a", Date: 10, Post: true, PeerID: &tg.PeerChannel{ChannelID: 1}}
+	api := &fakeAPI{msgs: []*tg.Message{m12, m11, m10}}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	d := &Daemon{
+		Fetcher: f,
+		Watched: map[int64]Watched{
+			1: {Slug: "chan", ChannelID: 1, Peer: peer()},
+		},
+	}
+
+	// Deleting a non-canonical album member (11) must rewrite the album post
+	// from survivors 10 and 12, not mark it deleted.
+	if err := d.onDelete(1, []int{11}); err != nil {
+		t.Fatal(err)
+	}
+	p10, _, err := s.ReadPost("chan", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p10.Deleted || strings.Contains(p10.Body, "#deleted") {
+		t.Fatalf("album post wrongly marked deleted: %+v", p10)
+	}
+	if len(p10.AlbumIDs) != 2 || p10.AlbumIDs[0] != 10 || p10.AlbumIDs[1] != 12 {
+		t.Fatalf("album ids after delete = %v", p10.AlbumIDs)
+	}
+	if !strings.Contains(p10.Body, "a") || !strings.Contains(p10.Body, "c") || strings.Contains(p10.Body, "b") {
+		t.Fatalf("album body after delete = %q", p10.Body)
+	}
+
+	// Deleting the canonical member (10) shifts the canonical post to 11,
+	// removes the old post file, and keeps the album not deleted.
+	if err := d.onDelete(1, []int{10}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Exists("chan", 10) {
+		t.Fatal("old canonical post 10 still exists")
+	}
+	p12, _, err := s.ReadPost("chan", 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p12.Deleted || len(p12.AlbumIDs) != 1 || p12.AlbumIDs[0] != 12 {
+		t.Fatalf("surviving album post = %+v", p12)
+	}
+	if !strings.Contains(p12.Body, "c") {
+		t.Fatalf("surviving album body = %q", p12.Body)
+	}
+	if s.Exists("chan", 11) {
+		t.Fatal("deleted member 11 was written as a post")
+	}
+
+	// Deleting the last remaining member marks the whole post deleted.
+	if err := d.onDelete(1, []int{12}); err != nil {
+		t.Fatal(err)
+	}
+	p12, _, err = s.ReadPost("chan", 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p12.Deleted || !strings.Contains(p12.Body, "#deleted") {
+		t.Fatalf("last album member delete = %+v", p12)
+	}
+}
+
+func TestDaemonDeleteAlbumCanonicalKeepsMediaFiles(t *testing.T) {
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m12 := &tg.Message{ID: 12, GroupedID: 9, Message: "c", Date: 12, Post: true, PeerID: &tg.PeerChannel{ChannelID: 1}}
+	m11 := &tg.Message{ID: 11, GroupedID: 9, Message: "b", Date: 11, Post: true, PeerID: &tg.PeerChannel{ChannelID: 1}}
+	m10 := &tg.Message{ID: 10, GroupedID: 9, Message: "a", Date: 10, Post: true, PeerID: &tg.PeerChannel{ChannelID: 1}}
+	api := &fakeAPI{msgs: []*tg.Message{m12, m11, m10}}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	mediaFile := filepath.Join(s.ChannelDir("chan"), "media", "10", "123.jpg")
+	if err := os.MkdirAll(filepath.Dir(mediaFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mediaFile, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := &Daemon{
+		Fetcher: f,
+		Watched: map[int64]Watched{
+			1: {Slug: "chan", ChannelID: 1, Peer: peer()},
+		},
+	}
+	if err := d.onDelete(1, []int{10}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Exists("chan", 10) {
+		t.Fatal("old canonical post 10 still exists")
+	}
+	p11, _, err := s.ReadPost("chan", 11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p11.Deleted || len(p11.AlbumIDs) != 2 || p11.AlbumIDs[0] != 11 || p11.AlbumIDs[1] != 12 {
+		t.Fatalf("new canonical album post = %+v", p11)
+	}
+	if !strings.Contains(p11.Body, "b") || !strings.Contains(p11.Body, "c") {
+		t.Fatalf("new canonical body = %q", p11.Body)
+	}
+	if _, err := os.Stat(mediaFile); err != nil {
+		t.Fatalf("media file was removed: %v", err)
 	}
 }
 

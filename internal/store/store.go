@@ -116,6 +116,18 @@ func (s *Store) Exists(slug string, id int) bool {
 	return err == nil
 }
 
+// RemovePost removes a post's markdown and raw JSON files. Media files under
+// the channel's media directory are retained.
+func (s *Store) RemovePost(slug string, id int) error {
+	for _, ext := range []string{".md", ".json"} {
+		p := filepath.Join(s.postsDir(slug), fmt.Sprintf("%d%s", id, ext))
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) IDs(slug string) ([]int, error) {
 	ents, err := os.ReadDir(s.postsDir(slug))
 	if os.IsNotExist(err) {

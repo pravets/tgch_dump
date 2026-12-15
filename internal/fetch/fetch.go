@@ -5,6 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -174,20 +177,18 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 	}
 	watermark := st.LastMessageID
 	initialMessages := st.Messages
-	limited := limit > 0
 	truncated := false
 	saveState := func() error {
-		if limited {
-			// A limit-truncated pass must never persist a new watermark,
-			// otherwise older history becomes unreachable. The processed
-			// message count is also held back so a later full pass counts
-			// those messages instead of double-counting them.
-			st2 := st
-			st2.LastMessageID = watermark
-			st2.Messages = initialMessages
-			return f.Store.SaveState(slug, st2)
-		}
-		return f.Store.SaveState(slug, st)
+		// Intermediate checkpoints during the history walk must keep the
+		// ORIGINAL watermark and message count: a crash or error mid-pass
+		// would otherwise persist advanced IDs and next Sync would never
+		// fetch older history. The final checkpoint below persists the
+		// advanced watermark once the pass has completed (or holds it back
+		// entirely for a limit-truncated pass).
+		st2 := st
+		st2.LastMessageID = watermark
+		st2.Messages = initialMessages
+		return f.Store.SaveState(slug, st2)
 	}
 	offsetID := 0
 	got := 0
@@ -366,6 +367,9 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 
 // Rescan re-fetches the last `window` messages and compares content hashes:
 // changed posts are rewritten, posts absent from the server are marked deleted.
+// The window is paginated across multiple getHistory calls so windows larger
+// than the server page size (~100) are fully covered instead of appearing
+// complete after a single short page.
 func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass, window int) (SyncResult, error) {
 	var res SyncResult
 	st, err := f.Store.LoadState(slug)
@@ -376,14 +380,39 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 		window = 100
 	}
 	saveState := func() error { return f.Store.SaveState(slug, st) }
-	resp, err := f.getHistory(ctx, &tg.MessagesGetHistoryRequest{
-		Peer:  ip,
-		Limit: window,
-	}, saveState)
-	if err != nil {
-		return res, fmt.Errorf("rescan history: %w", err)
+	var rawMsgs []tg.MessageClass
+	historyComplete := false
+	offsetID := 0
+	for len(rawMsgs) < window {
+		pageSize := window - len(rawMsgs)
+		if pageSize > 100 {
+			pageSize = 100
+		}
+		resp, err := f.getHistory(ctx, &tg.MessagesGetHistoryRequest{
+			Peer:     ip,
+			OffsetID: offsetID,
+			Limit:    pageSize,
+		}, saveState)
+		if err != nil {
+			return res, fmt.Errorf("rescan history: %w", err)
+		}
+		page := resultMessages(resp)
+		if len(page) == 0 {
+			historyComplete = true
+			break
+		}
+		rawMsgs = append(rawMsgs, page...)
+		lastID := rawLastID(page)
+		if lastID <= 0 || lastID == offsetID {
+			// Cannot advance further: treat as end of history.
+			historyComplete = true
+			break
+		}
+		offsetID = lastID
+		// A short page is NOT a signal that history ended (the server may
+		// cap pages below the requested size); keep paginating until the
+		// window is filled or an empty/stuck page is seen.
 	}
-	rawMsgs := resultMessages(resp)
 	if len(rawMsgs) == 0 {
 		// Empty history response (server glitch, empty channel, transient
 		// error): do not sweep — otherwise every known post would be
@@ -407,12 +436,23 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 			}
 		}
 		if isAlbum {
-			ids, complete := f.albumIDs(ctx, ip, u)
+			full, complete := f.albumMsgs(ctx, ip, u)
 			if !complete {
-				for _, id := range ids {
-					seen[id] = true
+				for _, m := range full {
+					seen[m.ID] = true
 				}
 				continue
+			}
+			if len(full) > len(u.msgs) {
+				// Complete album recovered from surrounding history: rebuild
+				// the canonical unit from all its members.
+				u.msgs = full
+				u.id = full[0].ID
+				for _, m := range full {
+					if m.ID < u.id {
+						u.id = m.ID
+					}
+				}
 			}
 		}
 		seen[u.id] = true
@@ -423,10 +463,13 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 		sum := hash(raw)
 		if st.Hashes[fmt.Sprint(u.id)] == sum {
 			// Content matches; only re-process a post previously marked
-			// deleted when the server has it again (revival).
+			// deleted when the server has it again (revival), or one whose
+			// media is missing while media downloads are enabled.
 			p, _, rerr := f.Store.ReadPost(slug, u.id)
 			if rerr != nil || !p.Deleted {
-				continue
+				if !f.WithMedia || f.mediaReady(slug, u) {
+					continue
+				}
 			}
 		}
 		r, err := f.processUnit(ctx, slug, u.msgs, &st)
@@ -440,7 +483,7 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 	}
 	// исчезнувшие посты в окне => deleted
 	oldest := rawLastID(rawMsgs)
-	complete := len(rawMsgs) < window
+	complete := historyComplete && len(rawMsgs) < window
 	for idStr := range st.Hashes {
 		var id int
 		if _, err := fmt.Sscan(idStr, &id); err != nil {
@@ -472,34 +515,54 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 	return res, nil
 }
 
-// albumIDs fetches the history around an album unit and returns every message
-// ID sharing its GroupedID plus whether the unit already contains the complete
-// album.
-func (f *Fetcher) albumIDs(ctx context.Context, ip tg.InputPeerClass, u postUnit) ([]int, bool) {
+// albumMsgs fetches history older than an album unit and returns all messages
+// sharing its GroupedID (including the unit's own messages) plus whether the
+// full album was observed. completeness is signalled by hitting a message with
+// a different GroupedID (album boundary) or the end of history; an error is
+// treated as incomplete so a partial album is never rewritten under a member ID.
+func (f *Fetcher) albumMsgs(ctx context.Context, ip tg.InputPeerClass, u postUnit) ([]*tg.Message, bool) {
+	if len(u.msgs) == 0 {
+		return nil, false
+	}
 	gid := groupedID(u.msgs[0])
 	seen := map[int]bool{}
-	var ids []int
+	var msgs []*tg.Message
+	maxID := 0
 	for _, m := range u.msgs {
 		if !seen[m.ID] {
 			seen[m.ID] = true
-			ids = append(ids, m.ID)
+			msgs = append(msgs, m)
+		}
+		if m.ID > maxID {
+			maxID = m.ID
 		}
 	}
+	const limit = 20
 	resp, err := f.getHistory(ctx, &tg.MessagesGetHistoryRequest{
 		Peer:     ip,
-		OffsetID: u.id + 11,
-		Limit:    15,
+		OffsetID: maxID + 1,
+		Limit:    limit,
 	}, nil)
 	if err != nil {
-		return ids, false
+		return msgs, false
 	}
-	for _, m := range toMessages(resultMessages(resp)) {
-		if groupedID(m) == gid && !seen[m.ID] {
-			seen[m.ID] = true
-			ids = append(ids, m.ID)
+	fetched := toMessages(resultMessages(resp))
+	complete := len(fetched) < limit
+	for _, m := range fetched {
+		if groupedID(m) == gid {
+			if !seen[m.ID] {
+				seen[m.ID] = true
+				msgs = append(msgs, m)
+			}
+			continue
 		}
+		// Albums are contiguous; a different grouped ID after the album run
+		// marks the older boundary, so the whole album has been seen.
+		complete = true
+		break
 	}
-	return ids, len(ids) == len(u.msgs)
+	sort.Slice(msgs, func(i, j int) bool { return msgs[i].ID < msgs[j].ID })
+	return msgs, complete
 }
 
 func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Message, st *store.State) (SyncResult, error) {
@@ -507,6 +570,14 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 	units := unitsOf(msgs)
 	for _, u := range units {
 		existed := f.Store.Exists(slug, u.id)
+		var oldPost model.Post
+		haveOld := false
+		if existed {
+			if op, _, err := f.Store.ReadPost(slug, u.id); err == nil {
+				oldPost = op
+				haveOld = true
+			}
+		}
 		mediaFiles := map[int64]render.MediaFile{}
 		var mediaMeta []model.Media
 		if f.WithMedia && f.Media != nil {
@@ -544,6 +615,30 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 					res.Bytes += size
 				}
 			}
+		} else if !f.WithMedia && haveOld && len(oldPost.Media) > 0 {
+			// --media=false rewrite: carry over the media references and body
+			// links from the stored post so previously downloaded files don't
+			// become orphaned and the markdown keeps its media links.
+			msgFileIDs := map[int64]int{}
+			for _, m := range u.msgs {
+				if info, ok := media.Extract(m); ok {
+					if _, dup := msgFileIDs[info.FileID]; !dup {
+						msgFileIDs[info.FileID] = m.ID
+					}
+				}
+			}
+			for _, om := range oldPost.Media {
+				rel := om.File
+				if !strings.HasPrefix(rel, "../") {
+					rel = "../" + strings.TrimPrefix(rel, "../")
+				}
+				key, ok := msgFileIDs[om.FileID]
+				if !ok && len(u.msgs) > 0 {
+					key = u.msgs[0].ID
+				}
+				mediaFiles[int64(key)] = render.MediaFile{FileID: om.FileID, Kind: om.Type, Rel: rel, MIME: om.MIME, Size: om.Size}
+			}
+			mediaMeta = append(mediaMeta, oldPost.Media...)
 		}
 		ref := func(kind string, id int64) (string, bool) {
 			for _, mf := range mediaFiles {
@@ -575,6 +670,31 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 		}
 	}
 	return res, nil
+}
+
+// mediaReady reports whether every media file referenced by the unit's
+// messages (and by the stored post frontmatter) already exists locally.
+func (f *Fetcher) mediaReady(slug string, u postUnit) bool {
+	dir := f.Store.ChannelDir(slug)
+	for _, m := range u.msgs {
+		info, ok := media.Extract(m)
+		if !ok {
+			continue
+		}
+		if _, _, ok := media.Lookup(dir, u.id, info); !ok {
+			return false
+		}
+	}
+	if p, _, err := f.Store.ReadPost(slug, u.id); err == nil {
+		for _, mm := range p.Media {
+			path := filepath.Join(dir, strings.TrimPrefix(mm.File, "../"))
+			st, err := os.Stat(path)
+			if err != nil || st.Size() <= 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func rel2store(rel string) string {

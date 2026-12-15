@@ -28,6 +28,9 @@ func Extract(msg *tg.Message) (Info, bool) {
 	var kind string
 	switch m := msg.Media.(type) {
 	case *tg.MessageMediaPhoto:
+		if m == nil || m.Photo == nil {
+			return Info{}, false
+		}
 		p, ok := m.Photo.AsNotEmpty()
 		if !ok {
 			return Info{}, false
@@ -46,6 +49,9 @@ func Extract(msg *tg.Message) (Info, bool) {
 			}
 		}
 	case *tg.MessageMediaDocument:
+		if m == nil || m.Document == nil {
+			return Info{}, false
+		}
 		d, ok := m.Document.AsNotEmpty()
 		if !ok {
 			return Info{}, false

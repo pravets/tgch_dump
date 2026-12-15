@@ -30,6 +30,9 @@ type fakeAPI struct {
 	onCall          func(call int)
 	count           int
 	channelMessages bool
+	failCall        int
+	failErr         error
+	maxPage         int
 }
 
 func (f *fakeAPI) MessagesGetHistory(ctx context.Context, req *tg.MessagesGetHistoryRequest) (tg.MessagesMessagesClass, error) {
@@ -38,6 +41,12 @@ func (f *fakeAPI) MessagesGetHistory(ctx context.Context, req *tg.MessagesGetHis
 		err := f.floods[0]
 		f.floods = f.floods[1:]
 		return nil, err
+	}
+	if f.failCall > 0 && f.calls == f.failCall {
+		if f.failErr != nil {
+			return nil, f.failErr
+		}
+		return nil, errors.New("fake api failure")
 	}
 	if f.onCall != nil {
 		f.onCall(f.calls)
@@ -70,6 +79,9 @@ func (f *fakeAPI) MessagesGetHistory(ctx context.Context, req *tg.MessagesGetHis
 		if req.Limit > 0 && len(out) >= req.Limit {
 			break
 		}
+	}
+	if f.maxPage > 0 && len(out) > f.maxPage {
+		out = out[:f.maxPage]
 	}
 	if f.channelMessages {
 		return &tg.MessagesChannelMessages{Messages: out, Count: f.count}, nil
@@ -351,12 +363,15 @@ func TestRescanPartialAlbumSingleMember(t *testing.T) {
 	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
 		t.Fatal(err)
 	}
-	// Window of 1 contains only the newest album member (id 12).
+	m12.Message = "c edited"
+	// Window of 1 contains only the newest album member (id 12), but the
+	// surrounding history reveals the complete album: it must be rewritten
+	// as the canonical album post under id 10, not skipped or stored under 12.
 	res, err := f.Rescan(context.Background(), "chan", peer(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res != (SyncResult{}) {
+	if res.Added != 0 || res.Updated != 1 || res.Deleted != 0 {
 		t.Fatalf("rescan = %+v", res)
 	}
 	if s.Exists("chan", 12) {
@@ -372,9 +387,232 @@ func TestRescanPartialAlbumSingleMember(t *testing.T) {
 	if p.Deleted {
 		t.Fatal("existing album post marked deleted")
 	}
+	if !strings.Contains(p.Body, "c edited") || len(p.AlbumIDs) != 3 {
+		t.Fatalf("album post not rewritten from full album: %+v", p)
+	}
 	ids, _ := s.IDs("chan")
 	if len(ids) != 1 || ids[0] != 10 {
 		t.Fatalf("post ids = %v", ids)
+	}
+}
+
+func TestRescanLargeWindowPaginatesAndKeepsOlderPosts(t *testing.T) {
+	s := mustStore(t)
+	msgs := make([]*tg.Message, 0, 150)
+	for id := 150; id >= 1; id-- {
+		msgs = append(msgs, msg(id, "m"))
+	}
+	api := &fakeAPI{msgs: msgs}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	api.requests = nil
+	// Edit the oldest message in the 150-message window (second page).
+	for _, m := range api.msgs {
+		if m.ID == 1 {
+			m.Message = "m1 edited"
+		}
+	}
+	res, err := f.Rescan(context.Background(), "chan", peer(), 150)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Updated != 1 || res.Deleted != 0 {
+		t.Fatalf("rescan = %+v, want updated=1 deleted=0", res)
+	}
+	if len(api.requests) != 2 {
+		t.Fatalf("rescan history requests = %d, want 2 pages", len(api.requests))
+	}
+	if api.requests[0].Limit != 100 || api.requests[1].Limit != 50 || api.requests[1].OffsetID == 0 {
+		t.Fatalf("rescan requests = %+v", api.requests)
+	}
+	p1, _, err := s.ReadPost("chan", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p1.Body, "m1 edited") {
+		t.Fatalf("oldest window post not updated: %q", p1.Body)
+	}
+	ids, _ := s.IDs("chan")
+	if len(ids) != 150 {
+		t.Fatalf("post count = %d, want 150", len(ids))
+	}
+	for _, id := range ids {
+		p, _, err := s.ReadPost("chan", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Deleted {
+			t.Fatalf("post %d falsely marked deleted after paginated rescan", id)
+		}
+	}
+}
+
+func TestRescanShortServerPagesDoNotSweepOlderPosts(t *testing.T) {
+	s := mustStore(t)
+	msgs := make([]*tg.Message, 0, 200)
+	for id := 200; id >= 1; id-- {
+		msgs = append(msgs, msg(id, "m"))
+	}
+	api := &fakeAPI{msgs: msgs}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	// Server caps every response at 50 messages even when 100 are requested
+	// and more history exists; window 150 must still paginate to 150.
+	api.maxPage = 50
+	api.requests = nil
+	for _, m := range api.msgs {
+		if m.ID == 51 {
+			m.Message = "m51 edited"
+		}
+	}
+	res, err := f.Rescan(context.Background(), "chan", peer(), 150)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Updated != 1 || res.Deleted != 0 {
+		t.Fatalf("rescan = %+v, want updated=1 deleted=0", res)
+	}
+	if len(api.requests) != 3 {
+		t.Fatalf("rescan history requests = %d, want 3 short pages", len(api.requests))
+	}
+	p51, _, err := s.ReadPost("chan", 51)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p51.Body, "m51 edited") {
+		t.Fatalf("third page post not updated: %q", p51.Body)
+	}
+	ids, _ := s.IDs("chan")
+	if len(ids) != 200 {
+		t.Fatalf("post count = %d, want 200", len(ids))
+	}
+	for _, id := range ids {
+		p, _, err := s.ReadPost("chan", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Deleted {
+			t.Fatalf("post %d falsely marked deleted with short server pages", id)
+		}
+	}
+}
+
+func TestSyncMediaFalseThenTrueDownloadsAndRewrites(t *testing.T) {
+	s := mustStore(t)
+	doc := &tg.Document{ID: 55, MimeType: "application/octet-stream", Size: 4, Date: 5, AccessHash: 7}
+	m := &tg.Message{
+		ID:      5,
+		Message: "with doc",
+		Date:    5,
+		Media:   &tg.MessageMediaDocument{Document: doc},
+	}
+	api := &fakeAPI{msgs: []*tg.Message{m}, count: 1}
+	dl := &fakeMediaDL{}
+	f := &Fetcher{API: api, Store: s, Media: dl, WithMedia: false}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if dl.calls != 0 {
+		t.Fatalf("media downloaded with WithMedia=false: calls=%d", dl.calls)
+	}
+	p, _, err := s.ReadPost("chan", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Media) != 0 {
+		t.Fatalf("post media = %+v, want none", p.Media)
+	}
+
+	// Enabling media later must re-process the hash-matching post and fetch
+	// its missing media, rewriting the markdown.
+	f.WithMedia = true
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dl.calls != 1 || res.Media != 1 || res.Updated != 1 {
+		t.Fatalf("sync with media = %+v, dl.calls=%d", res, dl.calls)
+	}
+	p, _, err = s.ReadPost("chan", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Media) != 1 || p.Media[0].FileID != 55 {
+		t.Fatalf("post media = %+v", p.Media)
+	}
+	if !strings.Contains(p.Body, "![document](../media/5/55.bin)") {
+		t.Fatalf("body missing media link: %q", p.Body)
+	}
+	if _, err := os.Stat(filepath.Join(s.ChannelDir("chan"), "media/5/55.bin")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Third pass with media already on disk must not re-download or rewrite.
+	res, err = f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dl.calls != 1 || res != (SyncResult{}) {
+		t.Fatalf("third sync = %+v, dl.calls=%d", res, dl.calls)
+	}
+}
+
+func TestSyncWithMediaFalsePreservesExistingMediaLinks(t *testing.T) {
+	s := mustStore(t)
+	doc := &tg.Document{ID: 55, MimeType: "application/octet-stream", Size: 4, Date: 5, AccessHash: 7}
+	m := &tg.Message{
+		ID:      5,
+		Message: "with doc",
+		Date:    5,
+		Media:   &tg.MessageMediaDocument{Document: doc},
+	}
+	api := &fakeAPI{msgs: []*tg.Message{m}, count: 1}
+	dl := &fakeMediaDL{}
+	f := &Fetcher{API: api, Store: s, Media: dl, WithMedia: true}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if dl.calls != 1 {
+		t.Fatalf("initial download calls = %d", dl.calls)
+	}
+	p, _, err := s.ReadPost("chan", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Media) != 1 || !strings.Contains(p.Body, "![document](../media/5/55.bin)") {
+		t.Fatalf("initial post = %+v", p)
+	}
+
+	// Edit the text, then sync with --media=false: the rewrite must preserve
+	// the existing media references and body link (and not re-download).
+	m.Message = "with doc edited"
+	f.WithMedia = false
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Updated != 1 || res.Media != 0 || dl.calls != 1 {
+		t.Fatalf("no-media sync = %+v, dl.calls=%d", res, dl.calls)
+	}
+	p, _, err = s.ReadPost("chan", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p.Body, "with doc edited") {
+		t.Fatalf("body not updated: %q", p.Body)
+	}
+	if !strings.Contains(p.Body, "![document](../media/5/55.bin)") {
+		t.Fatalf("media link dropped on --media=false rewrite: %q", p.Body)
+	}
+	if len(p.Media) != 1 || p.Media[0].FileID != 55 || p.Media[0].File != "media/5/55.bin" {
+		t.Fatalf("media frontmatter lost: %+v", p.Media)
+	}
+	if _, err := os.Stat(filepath.Join(s.ChannelDir("chan"), "media/5/55.bin")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -473,8 +711,54 @@ func TestSyncPersistsWatermarkMidLoop(t *testing.T) {
 	if res.Added != 5 {
 		t.Fatalf("sync = %+v", res)
 	}
-	if seenLast != 5 {
-		t.Fatalf("mid-sync persisted LastMessageID = %d, want 5", seenLast)
+	if seenLast != 0 {
+		t.Fatalf("mid-sync persisted LastMessageID = %d, want 0 (original watermark)", seenLast)
+	}
+	st, err := s.LoadState("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastMessageID != 5 {
+		t.Fatalf("final watermark = %d, want 5", st.LastMessageID)
+	}
+}
+
+func TestSyncErrorMidPassKeepsWatermark(t *testing.T) {
+	s := mustStore(t)
+	msgs := make([]*tg.Message, 0, 150)
+	for id := 150; id >= 1; id-- {
+		msgs = append(msgs, msg(id, "m"))
+	}
+	api := &fakeAPI{msgs: msgs, failCall: 2}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err == nil {
+		t.Fatal("expected error on second history page")
+	}
+	st, err := s.LoadState("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastMessageID != 0 || st.Messages != 0 {
+		t.Fatalf("state after failed pass = %+v, want watermark/messages held at 0", st)
+	}
+	// Recover and run again: all remaining older history must be fetched.
+	api.failCall = 0
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	st, err = s.LoadState("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastMessageID != 150 || st.Messages != 150 {
+		t.Fatalf("state after recovery = %+v", st)
+	}
+	ids, err := s.IDs("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 150 || ids[0] != 1 || ids[149] != 150 {
+		t.Fatalf("post ids count=%d first/last=%v", len(ids), ids)
 	}
 }
 

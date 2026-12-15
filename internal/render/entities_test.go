@@ -89,6 +89,22 @@ func TestEntitiesBlockquoteMultilinePrefixesEveryLine(t *testing.T) {
 	}
 }
 
+func TestEntitiesBlockquoteCloseAfterLinePrefix(t *testing.T) {
+	// Bold ends exactly at a newline inside a blockquote: the quote line
+	// prefix must be emitted before the close marker, otherwise the next
+	// line loses its "> " prefix.
+	text := "first\nsecond"
+	ents := []tg.MessageEntityClass{
+		&tg.MessageEntityBlockquote{Offset: 0, Length: 12},
+		&tg.MessageEntityBold{Offset: 0, Length: 6},
+	}
+	got := Entities(text, ents)
+	want := "\n> **first\n> **second\n"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestEntitiesMarkupTable(t *testing.T) {
 	tests := []struct {
 		name     string

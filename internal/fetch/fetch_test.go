@@ -1336,6 +1336,74 @@ func TestSyncRichMediaDownloadsAllAttachments(t *testing.T) {
 	}
 }
 
+func albumMsg(id int, gid int64, text string) *tg.Message {
+	return &tg.Message{ID: id, GroupedID: gid, Message: text, Date: id}
+}
+
+func TestFetchAlbumMessagesStopsAtAlbumBoundary(t *testing.T) {
+	m102 := albumMsg(102, 9, "c")
+	m100 := albumMsg(100, 9, "a")
+	msgs := []*tg.Message{m102, m100}
+	for id := 99; id >= 1; id-- {
+		msgs = append(msgs, msg(id, "older"))
+	}
+	api := &fakeAPI{msgs: msgs}
+	f := &Fetcher{API: api}
+	got, err := f.fetchAlbumMessages(context.Background(), peer(), []int{100, 101, 102}, []int{100, 101, 102})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != 100 || got[1].ID != 102 {
+		t.Fatalf("got ids %v, want [100 102]", got)
+	}
+	if len(api.requests) != 1 {
+		t.Fatalf("history pages = %d, want 1 (must stop at album boundary)", len(api.requests))
+	}
+}
+
+func TestFetchAlbumMessagesHonorsCanceledContext(t *testing.T) {
+	m102 := albumMsg(102, 9, "c")
+	m100 := albumMsg(100, 9, "a")
+	msgs := []*tg.Message{m102, m100}
+	for id := 99; id >= 1; id-- {
+		msgs = append(msgs, msg(id, "older"))
+	}
+	api := &fakeAPI{msgs: msgs}
+	f := &Fetcher{API: api}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := f.fetchAlbumMessages(ctx, peer(), []int{100, 101, 102}, []int{100, 101, 102})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if api.calls != 0 {
+		t.Fatalf("api calls = %d, want 0 on canceled context", api.calls)
+	}
+}
+
+func TestFetchAlbumMessagesCapsPagination(t *testing.T) {
+	var msgs []*tg.Message
+	var ids []int
+	for id := 10; id >= 1; id-- {
+		msgs = append(msgs, albumMsg(id, 9, "m"))
+		ids = append(ids, id)
+	}
+	// Server returns one message per page while the album spans 10 members;
+	// the fetch must be bounded by the page cap instead of walking history.
+	api := &fakeAPI{msgs: msgs, maxPage: 1}
+	f := &Fetcher{API: api}
+	got, err := f.fetchAlbumMessages(context.Background(), peer(), ids, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(api.requests) != 5 {
+		t.Fatalf("history pages = %d, want cap 5", len(api.requests))
+	}
+	if len(got) != 5 {
+		t.Fatalf("fetched %d messages, want 5", len(got))
+	}
+}
+
 func mustStore(t *testing.T) *store.Store {
 	t.Helper()
 	s, err := store.Open(t.TempDir())

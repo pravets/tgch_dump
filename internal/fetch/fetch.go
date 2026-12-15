@@ -570,14 +570,7 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 	units := unitsOf(msgs)
 	for _, u := range units {
 		existed := f.Store.Exists(slug, u.id)
-		var oldPost model.Post
-		haveOld := false
-		if existed {
-			if op, _, err := f.Store.ReadPost(slug, u.id); err == nil {
-				oldPost = op
-				haveOld = true
-			}
-		}
+		oldPost, haveOld := f.previousPost(slug, u)
 		mediaFiles := map[int64][]render.MediaFile{}
 		var mediaMeta []model.Media
 		if f.WithMedia && f.Media != nil {
@@ -589,21 +582,27 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 					})
 				}
 			}
+			dir := f.Store.ChannelDir(slug)
 			for _, m := range u.msgs {
 				for _, info := range media.Extract(m) {
+					var rel string
+					var size int64
 					cached := false
-					if _, _, ok := media.Lookup(f.Store.ChannelDir(slug), u.id, info); ok {
-						cached = true
+					if r, sz, ok := media.Lookup(dir, u.id, info); ok {
+						rel, size, cached = r, sz, true
+					} else if haveOld {
+						if r, sz, ok := oldMediaFile(dir, oldPost, info.FileID); ok {
+							rel, size, cached = r, sz, true
+						}
 					}
 					if !cached {
 						f.Progress.FileStart(info.Name, info.Size)
-					}
-					rel, size, err := media.Save(ctx, dl, f.Store.ChannelDir(slug), u.id, info)
-					if !cached {
+						var err error
+						rel, size, err = media.Save(ctx, dl, dir, u.id, info)
 						f.Progress.FileDone()
-					}
-					if err != nil {
-						return res, fmt.Errorf("download media %d: %w", info.FileID, err)
+						if err != nil {
+							return res, fmt.Errorf("download media %d: %w", info.FileID, err)
+						}
 					}
 					mf := render.MediaFile{FileID: info.FileID, Kind: info.Kind, Rel: rel, MIME: info.MIME, Size: size}
 					mediaFiles[int64(m.ID)] = append(mediaFiles[int64(m.ID)], mf)
@@ -701,6 +700,49 @@ func rel2store(rel string) string {
 		return rel[3:]
 	}
 	return rel
+}
+
+// previousPost returns the stored post this unit should inherit from. Besides
+// the post at the canonical ID it checks the post owning any album member ID,
+// covering canonical ID shifts after the first album member is deleted.
+func (f *Fetcher) previousPost(slug string, u postUnit) (model.Post, bool) {
+	if f.Store.Exists(slug, u.id) {
+		if p, _, err := f.Store.ReadPost(slug, u.id); err == nil {
+			return p, true
+		}
+	}
+	for _, m := range u.msgs {
+		if m.ID == u.id {
+			continue
+		}
+		p, ok := findOwningPostIn(f.Store, slug, m.ID)
+		if !ok || p.ID == u.id || p.Deleted {
+			continue
+		}
+		return p, true
+	}
+	return model.Post{}, false
+}
+
+// oldMediaFile returns the existing on-disk media path from a previous post,
+// allowing a canonical shift to re-link media stored under the old post ID
+// instead of re-downloading or orphaning it.
+func oldMediaFile(channelDir string, oldPost model.Post, fileID int64) (string, int64, bool) {
+	for _, mm := range oldPost.Media {
+		if mm.FileID != fileID {
+			continue
+		}
+		rel := strings.TrimPrefix(mm.File, "../")
+		if rel == "" {
+			continue
+		}
+		st, err := os.Stat(filepath.Join(channelDir, filepath.FromSlash(rel)))
+		if err != nil || st.Size() <= 0 {
+			continue
+		}
+		return "../" + rel, st.Size(), true
+	}
+	return "", 0, false
 }
 
 func hash(b []byte) string {

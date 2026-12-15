@@ -93,6 +93,22 @@ func TestRichEmbedPostIncludesBlocksAndCaption(t *testing.T) {
 	}
 }
 
+func TestRichEmbedPostQuotesMultilineCaption(t *testing.T) {
+	rm := tg.RichMessage{Blocks: []tg.PageBlockClass{
+		&tg.PageBlockEmbedPost{
+			URL:     "https://example.com/post",
+			Author:  "Alice",
+			Date:    1700000000,
+			Caption: tg.PageCaption{Text: &tg.TextPlain{Text: "line one\nline two"}},
+		},
+	}}
+	got := Rich(rm, nil)
+	want := "> _— line one\n> line two_"
+	if !strings.Contains(got, want) {
+		t.Fatalf("multi-line embed caption not quoted line-by-line:\n%s", got)
+	}
+}
+
 func TestRichMediaRef(t *testing.T) {
 	rm := tg.RichMessage{
 		Photos: []tg.PhotoClass{&tg.Photo{ID: 777}},

@@ -171,7 +171,7 @@ func block(b tg.PageBlockClass, ref MediaRef) string {
 			}
 		}
 		if c := captionText(v.Caption); c != "" {
-			sections = append(sections, "> _— "+c+"_")
+			sections = append(sections, quoteLines("_— "+c+"_"))
 		}
 		return strings.Join(sections, "\n>\n")
 	case *tg.PageBlockChannel:

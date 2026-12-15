@@ -11,7 +11,7 @@ import (
 
 type marker struct {
 	pos   int // byte offset
-	order int // 0 = close, 1 = line prefix, 2 = open
+	order int // 0 = line prefix, 1 = close, 2 = open
 	start int // entity start byte offset (for close ordering)
 	end   int // entity end byte offset (for open ordering)
 	seq   int // entity input order (tie breaker)
@@ -53,7 +53,7 @@ func Entities(text string, entities []tg.MessageEntityClass) string {
 			markers = append(markers, marker{pos: startB, order: 2, start: startB, end: endB, seq: seq, text: open})
 		}
 		if close != "" {
-			markers = append(markers, marker{pos: endB, order: 0, start: startB, end: endB, seq: seq, text: close})
+			markers = append(markers, marker{pos: endB, order: 1, start: startB, end: endB, seq: seq, text: close})
 		}
 		if _, ok := e.(*tg.MessageEntityBlockquote); ok {
 			// Keep every line of a multi-paragraph quote quoted, including
@@ -66,7 +66,7 @@ func Entities(text string, entities []tg.MessageEntityClass) string {
 				if text[i+1] == '\n' {
 					prefix = ">"
 				}
-				markers = append(markers, marker{pos: i + 1, order: 1, start: startB, end: endB, seq: seq, text: prefix})
+				markers = append(markers, marker{pos: i + 1, order: 0, start: startB, end: endB, seq: seq, text: prefix})
 			}
 		}
 	}
@@ -87,7 +87,7 @@ func Entities(text string, entities []tg.MessageEntityClass) string {
 				return a.end > b.end
 			}
 			return a.seq < b.seq
-		case 0: // closes: inner (larger start) first, then reverse input order
+		case 1: // closes: inner (larger start) first, then reverse input order
 			if a.start != b.start {
 				return a.start > b.start
 			}

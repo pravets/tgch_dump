@@ -95,7 +95,7 @@ func (d *Daemon) RegisterHandlers(disp *tg.UpdateDispatcher) {
 		return nil
 	})
 	disp.OnDeleteChannelMessages(func(ctx context.Context, e tg.Entities, upd *tg.UpdateDeleteChannelMessages) error {
-		return d.onDelete(upd.ChannelID, upd.Messages)
+		return d.onDelete(ctx, upd.ChannelID, upd.Messages)
 	})
 }
 
@@ -104,11 +104,11 @@ func (d *Daemon) RegisterHandlers(disp *tg.UpdateDispatcher) {
 // album messages, and the whole album is marked deleted only when no members
 // remain. IDs that were never dumped are skipped so one missing post does not
 // abort the rest of the batch.
-func (d *Daemon) onDelete(channelID int64, ids []int) error {
+func (d *Daemon) onDelete(ctx context.Context, channelID int64, ids []int) error {
 	if d.bufferDelete(channelID, ids) {
 		return nil
 	}
-	return d.processDelete(channelID, ids)
+	return d.processDelete(ctx, channelID, ids)
 }
 
 // BeginInitialSync enables buffering of live updates. Handlers should be
@@ -122,34 +122,48 @@ func (d *Daemon) BeginInitialSync() {
 }
 
 // EndInitialSync stops buffering and processes queued updates sequentially in
-// arrival order. Updates arriving after buffering is disabled are handled
-// directly by the handlers.
+// arrival order. Buffering stays enabled while queued updates are drained, so
+// live updates arriving during the flush are appended after the older buffered
+// items and can never race ahead of them (and get overwritten by stale edits).
+// The buffering flag is cleared atomically once no pending update remains.
 func (d *Daemon) EndInitialSync(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	d.bufMu.Lock()
-	d.buffering = false
-	pending := d.pending
-	d.pending = nil
-	d.bufMu.Unlock()
-
 	var firstErr error
-	for _, u := range pending {
-		var err error
-		if u.msg != nil {
-			err = d.processMessage(ctx, u.msg)
-		} else {
-			err = d.processDelete(u.deleteCID, u.deleteIDs)
+	for {
+		d.bufMu.Lock()
+		if len(d.pending) == 0 {
+			d.buffering = false
+			d.bufMu.Unlock()
+			return firstErr
 		}
-		if err != nil && firstErr == nil {
-			firstErr = err
+		pending := d.pending
+		d.pending = nil
+		d.bufMu.Unlock()
+
+		for _, u := range pending {
+			var err error
+			if u.msg != nil {
+				err = d.processMessage(ctx, u.msg)
+			} else {
+				err = d.processDelete(ctx, u.deleteCID, u.deleteIDs)
+			}
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return firstErr
 }
 
 func (d *Daemon) bufferMessage(m *tg.Message) bool {
+	cid, ok := ChannelIDOf(m)
+	if !ok {
+		return false
+	}
+	if _, watched := d.watcher(cid); !watched {
+		return false
+	}
 	d.bufMu.Lock()
 	defer d.bufMu.Unlock()
 	if !d.buffering {
@@ -160,6 +174,9 @@ func (d *Daemon) bufferMessage(m *tg.Message) bool {
 }
 
 func (d *Daemon) bufferDelete(channelID int64, ids []int) bool {
+	if _, watched := d.watcher(channelID); !watched {
+		return false
+	}
 	d.bufMu.Lock()
 	defer d.bufMu.Unlock()
 	if !d.buffering {
@@ -175,7 +192,7 @@ func (d *Daemon) bufferDelete(channelID int64, ids []int) bool {
 // album messages, and the whole album is marked deleted only when no members
 // remain. IDs that were never dumped are skipped so one missing post does not
 // abort the rest of the batch.
-func (d *Daemon) processDelete(channelID int64, ids []int) error {
+func (d *Daemon) processDelete(ctx context.Context, channelID int64, ids []int) error {
 	w, ok := d.watcher(channelID)
 	if !ok {
 		return nil
@@ -228,7 +245,7 @@ func (d *Daemon) processDelete(channelID int64, ids []int) error {
 			d.Fetcher.Progress.EventFor(w.Slug, fmt.Sprintf("delete #%d", owner.ID))
 			continue
 		}
-		if err := d.rewriteAlbumAfterDelete(w, owner, survivors); err != nil {
+		if err := d.rewriteAlbumAfterDelete(ctx, w, owner, survivors); err != nil {
 			return err
 		}
 		d.Fetcher.Progress.EventFor(w.Slug, fmt.Sprintf("delete #%d", id))
@@ -258,13 +275,16 @@ func (d *Daemon) findOwningPost(slug string, id int) (model.Post, bool) {
 // rewriteAlbumAfterDelete re-fetches the surviving album messages and rewrites
 // the canonical album post under the lowest surviving ID. The old post file is
 // removed (media files are retained on disk).
-func (d *Daemon) rewriteAlbumAfterDelete(w Watched, owner model.Post, survivors []int) error {
+func (d *Daemon) rewriteAlbumAfterDelete(ctx context.Context, w Watched, owner model.Post, survivors []int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if d.Fetcher.API == nil {
 		// No API available: keep the existing post rather than deleting a
 		// still-partially-existing album.
 		return nil
 	}
-	msgs, err := d.Fetcher.fetchAlbumMessages(context.Background(), w.Peer, owner.AlbumIDs, survivors)
+	msgs, err := d.Fetcher.fetchAlbumMessages(ctx, w.Peer, owner.AlbumIDs, survivors)
 	if err != nil {
 		return err
 	}
@@ -276,7 +296,7 @@ func (d *Daemon) rewriteAlbumAfterDelete(w Watched, owner model.Post, survivors 
 	if err != nil {
 		return err
 	}
-	if _, err := d.Fetcher.processUnit(context.Background(), w.Slug, msgs, &st); err != nil {
+	if _, err := d.Fetcher.processUnit(ctx, w.Slug, msgs, &st); err != nil {
 		return err
 	}
 	newID := msgs[0].ID
@@ -295,7 +315,9 @@ func (d *Daemon) rewriteAlbumAfterDelete(w Watched, owner model.Post, survivors 
 }
 
 // fetchAlbumMessages fetches recent history and returns the messages whose IDs
-// are in survivors (and which belong to the album's GroupedID).
+// are in survivors (and which belong to the album's GroupedID). Albums are
+// contiguous in channel history, so paging stops at the first message with a
+// different GroupedID, is capped at maxAlbumPages, and honors ctx.
 func (f *Fetcher) fetchAlbumMessages(ctx context.Context, ip tg.InputPeerClass, albumIDs, survivors []int) ([]*tg.Message, error) {
 	if len(survivors) == 0 {
 		return nil, nil
@@ -303,6 +325,13 @@ func (f *Fetcher) fetchAlbumMessages(ctx context.Context, ip tg.InputPeerClass, 
 	want := make(map[int]bool, len(survivors))
 	for _, id := range survivors {
 		want[id] = true
+	}
+	members := make(map[int]bool, len(albumIDs)+len(survivors))
+	for _, id := range albumIDs {
+		members[id] = true
+	}
+	for _, id := range survivors {
+		members[id] = true
 	}
 	maxID := 0
 	for _, id := range albumIDs {
@@ -315,9 +344,16 @@ func (f *Fetcher) fetchAlbumMessages(ctx context.Context, ip tg.InputPeerClass, 
 			maxID = id
 		}
 	}
+	const maxAlbumPages = 5
+	pages := 0
 	var out []*tg.Message
+	var albumGID int64
+	haveGID := false
 	offsetID := maxID + 1
-	for len(out) < len(survivors) {
+	for len(out) < len(survivors) && pages < maxAlbumPages {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		limit := len(survivors) + 10
 		if limit < 20 {
 			limit = 20
@@ -325,6 +361,7 @@ func (f *Fetcher) fetchAlbumMessages(ctx context.Context, ip tg.InputPeerClass, 
 		if limit > 100 {
 			limit = 100
 		}
+		pages++
 		resp, err := f.getHistory(ctx, &tg.MessagesGetHistoryRequest{
 			Peer:     ip,
 			OffsetID: offsetID,
@@ -338,7 +375,20 @@ func (f *Fetcher) fetchAlbumMessages(ctx context.Context, ip tg.InputPeerClass, 
 			break
 		}
 		lastID := 0
+		boundary := false
 		for _, m := range page {
+			gid := groupedID(m)
+			if !haveGID {
+				if !members[m.ID] {
+					boundary = true
+					break
+				}
+				albumGID = gid
+				haveGID = true
+			} else if gid != albumGID {
+				boundary = true
+				break
+			}
 			if want[m.ID] {
 				out = append(out, m)
 				delete(want, m.ID)
@@ -346,6 +396,9 @@ func (f *Fetcher) fetchAlbumMessages(ctx context.Context, ip tg.InputPeerClass, 
 			if lastID == 0 || m.ID < lastID {
 				lastID = m.ID
 			}
+		}
+		if boundary || len(want) == 0 {
+			break
 		}
 		if lastID == 0 || lastID == offsetID {
 			break

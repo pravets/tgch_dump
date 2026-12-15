@@ -173,7 +173,7 @@ func TestDaemonProgressEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	for _, want := range []string{"new #5", "edit #5", "delete #5"} {
+	for _, want := range []string{"[chan] new #5", "[chan] edit #5", "[chan] delete #5"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("daemon events missing %q: %q", want, out)
 		}

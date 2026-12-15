@@ -173,14 +173,18 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 		return res, err
 	}
 	watermark := st.LastMessageID
+	initialMessages := st.Messages
 	limited := limit > 0
 	truncated := false
 	saveState := func() error {
 		if limited {
 			// A limit-truncated pass must never persist a new watermark,
-			// otherwise older history becomes unreachable.
+			// otherwise older history becomes unreachable. The processed
+			// message count is also held back so a later full pass counts
+			// those messages instead of double-counting them.
 			st2 := st
 			st2.LastMessageID = watermark
+			st2.Messages = initialMessages
 			return f.Store.SaveState(slug, st2)
 		}
 		return f.Store.SaveState(slug, st)
@@ -198,9 +202,12 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 		var total int64
 		if limit > 0 {
 			total = int64(limit)
+			if count := int64(resultCount(resp)); count > 0 && count < total {
+				total = count
+			}
 		} else if count := int64(resultCount(resp)); count > 0 {
 			if watermark > 0 {
-				total = count - int64(len(st.Hashes))
+				total = count - int64(st.Messages)
 			} else {
 				total = count
 			}
@@ -278,6 +285,7 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 				break
 			}
 			f.Progress.AddMessages(1)
+			st.Messages++
 		}
 		msgs := toMessages(raw)
 		var fresh []*tg.Message
@@ -323,9 +331,10 @@ func (f *Fetcher) Sync(ctx context.Context, slug string, ip tg.InputPeerClass, l
 	}
 	if truncated {
 		// Posts fetched by a limited pass are written idempotently, but the
-		// watermark stays put and the trailing rescan is skipped so a later
-		// full pass can still reach all older history.
+		// watermark and message count stay put and the trailing rescan is
+		// skipped so a later full pass can still reach all older history.
 		st.LastMessageID = watermark
+		st.Messages = initialMessages
 		if err := f.Store.SaveState(slug, st); err != nil {
 			return res, err
 		}
@@ -379,7 +388,7 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 		// Empty history response (server glitch, empty channel, transient
 		// error): do not sweep — otherwise every known post would be
 		// marked deleted.
-		f.Progress.Event(fmt.Sprintf("rescan %s: updated=%d deleted=%d", slug, res.Updated, res.Deleted))
+		f.Progress.EventFor(slug, fmt.Sprintf("rescan: updated=%d deleted=%d", res.Updated, res.Deleted))
 		return res, nil
 	}
 	msgs := toMessages(rawMsgs)
@@ -459,8 +468,7 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 	if err := f.Store.SaveState(slug, st); err != nil {
 		return res, err
 	}
-	f.Progress.SetCounters(int64(res.Added), int64(res.Updated), int64(res.Media), res.Bytes)
-	f.Progress.Event(fmt.Sprintf("rescan %s: updated=%d deleted=%d", slug, res.Updated, res.Deleted))
+	f.Progress.EventFor(slug, fmt.Sprintf("rescan: updated=%d deleted=%d", res.Updated, res.Deleted))
 	return res, nil
 }
 
@@ -515,16 +523,26 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 				if !ok {
 					continue
 				}
-				f.Progress.FileStart(info.Name, info.Size)
+				cached := false
+				if _, _, ok := media.Lookup(f.Store.ChannelDir(slug), u.id, info); ok {
+					cached = true
+				}
+				if !cached {
+					f.Progress.FileStart(info.Name, info.Size)
+				}
 				rel, size, err := media.Save(ctx, dl, f.Store.ChannelDir(slug), u.id, info)
-				f.Progress.FileDone()
+				if !cached {
+					f.Progress.FileDone()
+				}
 				if err != nil {
 					return res, fmt.Errorf("download media %d: %w", info.FileID, err)
 				}
 				mediaFiles[int64(m.ID)] = render.MediaFile{FileID: info.FileID, Kind: info.Kind, Rel: rel, MIME: info.MIME, Size: size}
 				mediaMeta = append(mediaMeta, model.Media{FileID: info.FileID, Type: info.Kind, File: rel2store(rel), MIME: info.MIME, Size: size})
-				res.Media++
-				res.Bytes += size
+				if !cached {
+					res.Media++
+					res.Bytes += size
+				}
 			}
 		}
 		ref := func(kind string, id int64) (string, bool) {

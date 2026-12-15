@@ -120,7 +120,7 @@ dump:
 <out>/
 ├── .session/               # сессия Telegram (по умолчанию, 0700)
 └── <slug>/
-    ├── state.json          # schema_version, channel_id, last_message_id, hashes, last_scan_unix
+    ├── state.json          # schema_version, channel_id, last_message_id, messages, hashes, last_scan_unix
     ├── posts/
     │   ├── <id>.md         # frontmatter (id, date, source, views, reactions, media...) + текст
     │   └── <id>.json       # сырой TL-JSON поста (массив сообщений альбома)

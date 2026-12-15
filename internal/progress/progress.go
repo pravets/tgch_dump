@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/schollz/progressbar/v3"
@@ -34,8 +35,11 @@ type Options struct {
 	Now   func() time.Time
 }
 
-// Progress reports dump progress to Out. All methods are nil-safe.
+// Progress reports dump progress to Out. All methods are nil-safe and safe for
+// concurrent use (daemon update handlers and rescan loops share one reporter).
 type Progress struct {
+	mu sync.Mutex
+
 	mode Mode
 	out  io.Writer
 	now  func() time.Time
@@ -100,7 +104,12 @@ func New(o Options) *Progress {
 
 // StartChannel begins reporting for a channel. total <= 0 means unknown.
 func (p *Progress) StartChannel(slug string, total int64) {
-	if p == nil || p.closed || p.mode == ModeOff {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.mode == ModeOff {
 		return
 	}
 	if p.bar != nil {
@@ -146,7 +155,12 @@ func (p *Progress) StartChannel(slug string, total int64) {
 
 // AddMessages records n processed messages and updates the bar/status line.
 func (p *Progress) AddMessages(n int64) {
-	if p == nil || p.closed || p.mode == ModeOff {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.mode == ModeOff {
 		return
 	}
 	p.processed += n
@@ -168,7 +182,12 @@ func (p *Progress) AddMessages(n int64) {
 
 // SetCounters updates added/updated/media/bytes counters.
 func (p *Progress) SetCounters(added, updated, media int64, bytes int64) {
-	if p == nil || p.closed || p.mode == ModeOff {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.mode == ModeOff {
 		return
 	}
 	p.added = added
@@ -182,7 +201,12 @@ func (p *Progress) SetCounters(added, updated, media int64, bytes int64) {
 
 // FileStart starts a per-file bar for files larger than 1 MiB in bar mode.
 func (p *Progress) FileStart(name string, total int64) {
-	if p == nil || p.closed || p.mode != ModeBar || total <= fileBarMinSize {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.mode != ModeBar || total <= fileBarMinSize {
 		return
 	}
 	if p.fileBar != nil {
@@ -211,7 +235,12 @@ func (p *Progress) noteBarError(err error) {
 
 // FileProgress updates the current per-file bar.
 func (p *Progress) FileProgress(done int64) {
-	if p == nil || p.closed || p.mode != ModeBar || p.fileBar == nil {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.mode != ModeBar || p.fileBar == nil {
 		return
 	}
 	_ = p.fileBar.Set64(done)
@@ -219,7 +248,12 @@ func (p *Progress) FileProgress(done int64) {
 
 // FileDone finishes the current per-file bar.
 func (p *Progress) FileDone() {
-	if p == nil || p.closed || p.mode != ModeBar || p.fileBar == nil {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.mode != ModeBar || p.fileBar == nil {
 		return
 	}
 	_ = p.fileBar.Finish()
@@ -227,14 +261,36 @@ func (p *Progress) FileDone() {
 	p.fileBar = nil
 }
 
-// Event prints a single event line (plain and bar modes).
+// Event prints a single event line (plain and bar modes), prefixed with the
+// channel started most recently via StartChannel.
 func (p *Progress) Event(msg string) {
-	if p == nil || p.closed || p.mode == ModeOff {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.eventLocked(p.slug, msg)
+}
+
+// EventFor prints an event line attributed to an explicit channel without
+// touching the current channel state. It is safe to call concurrently with
+// another channel's StartChannel/AddMessages.
+func (p *Progress) EventFor(slug, msg string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.eventLocked(slug, msg)
+}
+
+func (p *Progress) eventLocked(slug, msg string) {
+	if p.closed || p.mode == ModeOff {
 		return
 	}
 	line := msg
-	if p.slug != "" {
-		line = fmt.Sprintf("[%s] %s", p.slug, msg)
+	if slug != "" {
+		line = fmt.Sprintf("[%s] %s", slug, msg)
 	}
 	if p.mode == ModeBar && p.bar != nil {
 		_ = p.bar.Clear()
@@ -247,7 +303,12 @@ func (p *Progress) Event(msg string) {
 
 // FinishChannel prints the final status line and optional summary.
 func (p *Progress) FinishChannel(summary string) {
-	if p == nil || p.closed || p.mode == ModeOff {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.mode == ModeOff {
 		return
 	}
 	switch p.mode {
@@ -285,7 +346,12 @@ func (p *Progress) FinishChannel(summary string) {
 
 // Close releases any active bars. It is idempotent.
 func (p *Progress) Close() {
-	if p == nil || p.closed {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
 		return
 	}
 	p.closed = true

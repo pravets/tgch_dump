@@ -24,6 +24,7 @@ type State struct {
 	Username      string            `json:"username,omitempty"`
 	Title         string            `json:"title,omitempty"`
 	LastMessageID int               `json:"last_message_id"`
+	Messages      int               `json:"messages,omitempty"`
 	Hashes        map[string]string `json:"hashes,omitempty"`
 	LastScanUnix  int64             `json:"last_scan_unix,omitempty"`
 }

@@ -71,15 +71,31 @@ type ProgressDownloader interface {
 	WithProgress(fn func(done, total int64)) Downloader
 }
 
-func Save(ctx context.Context, d Downloader, channelDir string, postID int, info Info) (string, int64, error) {
+func mediaPath(channelDir string, postID int, info Info) (full, rel, dir, fname string) {
 	ext := filepath.Ext(info.Name)
 	if ext == "" {
 		ext = ".bin"
 	}
-	fname := strconv.FormatInt(info.FileID, 10) + ext
-	dir := filepath.Join(channelDir, "media", strconv.Itoa(postID))
-	full := filepath.Join(dir, fname)
-	rel := "../media/" + strconv.Itoa(postID) + "/" + fname
+	fname = strconv.FormatInt(info.FileID, 10) + ext
+	dir = filepath.Join(channelDir, "media", strconv.Itoa(postID))
+	full = filepath.Join(dir, fname)
+	rel = "../media/" + strconv.Itoa(postID) + "/" + fname
+	return full, rel, dir, fname
+}
+
+// Lookup reports whether the media file already exists on disk (non-empty)
+// without downloading it. It returns the relative path and stored size.
+func Lookup(channelDir string, postID int, info Info) (rel string, size int64, ok bool) {
+	full, rel, _, _ := mediaPath(channelDir, postID, info)
+	st, err := os.Stat(full)
+	if err != nil || st.Size() <= 0 {
+		return "", 0, false
+	}
+	return rel, st.Size(), true
+}
+
+func Save(ctx context.Context, d Downloader, channelDir string, postID int, info Info) (string, int64, error) {
+	full, rel, dir, _ := mediaPath(channelDir, postID, info)
 	if st, err := os.Stat(full); err == nil && st.Size() > 0 {
 		return rel, st.Size(), nil
 	}

@@ -124,6 +124,7 @@ func Parse(args []string) (Config, error) {
 // can be loaded before registering flag defaults.
 func scanConfigPath(args []string) (string, error) {
 	path := ""
+	seen := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -136,11 +137,17 @@ func scanConfigPath(args []string) (string, error) {
 			}
 			i++
 			path = args[i]
+			seen = true
 		case strings.HasPrefix(a, "--config="):
 			path = strings.TrimPrefix(a, "--config=")
+			seen = true
 		case strings.HasPrefix(a, "-config="):
 			path = strings.TrimPrefix(a, "-config=")
+			seen = true
 		}
+	}
+	if seen && strings.TrimSpace(path) == "" {
+		return "", errors.New("config path is empty")
 	}
 	return path, nil
 }

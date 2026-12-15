@@ -829,9 +829,111 @@ func TestRescanProgressEvent(t *testing.T) {
 	if res.Updated != 1 || res.Deleted != 1 {
 		t.Fatalf("rescan = %+v", res)
 	}
-	if out := buf.String(); !strings.Contains(out, "rescan chan: updated=1 deleted=1") {
+	if out := buf.String(); !strings.Contains(out, "[chan] rescan: updated=1 deleted=1") {
 		t.Fatalf("rescan event missing: %q", out)
 	}
+	if out := buf.String(); strings.Contains(out, "rescan chan:") {
+		t.Fatalf("rescan event duplicates slug: %q", out)
+	}
+}
+
+func TestSyncProgressAlbumIncrementalTotalReaches100(t *testing.T) {
+	s := mustStore(t)
+	// Album of 2 messages + 1 single post = 3 messages total, but only 2
+	// stored units (hashes). An incremental Sync with one new single must
+	// report total 1, not 4-2=2.
+	album2 := &tg.Message{ID: 3, GroupedID: 7, Message: "alb2", Date: 3}
+	album1 := &tg.Message{ID: 2, GroupedID: 7, Message: "alb1", Date: 2}
+	single := msg(1, "one")
+	api := &fakeAPI{
+		msgs:            []*tg.Message{album2, album1, single},
+		count:           3,
+		channelMessages: true,
+	}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.LoadState("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Messages != 3 {
+		t.Fatalf("state.Messages = %d, want 3", st.Messages)
+	}
+	api.msgs = append([]*tg.Message{msg(4, "four")}, api.msgs...)
+	api.count = 4
+	var buf bytes.Buffer
+	f.Progress = progress.New(progress.Options{Mode: "plain", Out: &buf, IsTTY: false})
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "[chan] start: 0/1") || !strings.Contains(out, "1/1 (100%)") {
+		t.Fatalf("album incremental progress output = %q", out)
+	}
+}
+
+func TestSyncProgressLimitLargerThanChannel(t *testing.T) {
+	s := mustStore(t)
+	api := &fakeAPI{
+		msgs:            []*tg.Message{msg(2, "two"), msg(1, "one")},
+		count:           2,
+		channelMessages: true,
+	}
+	var buf bytes.Buffer
+	p := progress.New(progress.Options{Mode: "plain", Out: &buf, IsTTY: false})
+	f := &Fetcher{API: api, Store: s, Progress: p}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 10); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "[chan] start: 0/2") || !strings.Contains(out, "2/2 (100%)") {
+		t.Fatalf("limit > count progress output = %q", out)
+	}
+	if strings.Contains(out, "0/10") || strings.Contains(out, "2/10") {
+		t.Fatalf("limit total not capped by channel count: %q", out)
+	}
+}
+
+func TestSyncCachedMediaDoesNotShowBarOrCounters(t *testing.T) {
+	s := mustStore(t)
+	doc := &tg.Document{ID: 55, MimeType: "application/octet-stream", Size: 2 << 20, Date: 5, AccessHash: 7}
+	m := &tg.Message{
+		ID:      5,
+		Message: "with doc",
+		Date:    5,
+		Media:   &tg.MessageMediaDocument{Document: doc},
+	}
+	api := &fakeAPI{msgs: []*tg.Message{m}, count: 1}
+	dl := &fakeMediaDL{}
+	f := &Fetcher{API: api, Store: s, Media: dl, WithMedia: true}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if dl.calls != 1 {
+		t.Fatalf("first sync download calls = %d, want 1", dl.calls)
+	}
+
+	// Edit the text so a rescan re-processes the post; the media file is
+	// already cached and must not flash a file bar or inflate counters.
+	m.Message = "with doc edited"
+	var buf bytes.Buffer
+	f.Progress = progress.New(progress.Options{Mode: "bar", Out: &buf, IsTTY: true})
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dl.calls != 1 {
+		t.Fatalf("cached media re-downloaded: calls = %d", dl.calls)
+	}
+	if res.Media != 0 || res.Bytes != 0 {
+		t.Fatalf("cached media counted: %+v", res)
+	}
+	if strings.Contains(buf.String(), "55.bin") {
+		t.Fatalf("cached media started a file bar: %q", buf.String())
+	}
+	f.Progress.Close()
 }
 
 type fakeMediaDL struct {

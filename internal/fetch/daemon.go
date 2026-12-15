@@ -103,7 +103,7 @@ func (d *Daemon) onDelete(channelID int64, ids []int) error {
 			}
 			return err
 		}
-		d.Fetcher.Progress.Event(fmt.Sprintf("delete #%d", id))
+		d.Fetcher.Progress.EventFor(w.Slug, fmt.Sprintf("delete #%d", id))
 	}
 	return nil
 }
@@ -119,6 +119,7 @@ func (f *Fetcher) HandleMessage(ctx context.Context, slug string, m *tg.Message)
 	if err == nil {
 		if m.ID > st.LastMessageID {
 			st.LastMessageID = m.ID
+			st.Messages++
 		}
 		err = f.Store.SaveState(slug, st)
 	}
@@ -151,9 +152,9 @@ func (d *Daemon) onMessage(ctx context.Context, m *tg.Message) error {
 		return err
 	}
 	if existed {
-		d.Fetcher.Progress.Event(fmt.Sprintf("edit #%d", m.ID))
+		d.Fetcher.Progress.EventFor(w.Slug, fmt.Sprintf("edit #%d", m.ID))
 	} else {
-		d.Fetcher.Progress.Event(fmt.Sprintf("new #%d", m.ID))
+		d.Fetcher.Progress.EventFor(w.Slug, fmt.Sprintf("new #%d", m.ID))
 	}
 	return nil
 }

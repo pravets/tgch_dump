@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -307,6 +308,51 @@ func TestNilProgressIsSafe(t *testing.T) {
 	p.Event("e")
 	p.FinishChannel("done")
 	p.Close()
+}
+
+func TestEventForUsesExplicitSlug(t *testing.T) {
+	var buf bytes.Buffer
+	p := New(Options{Mode: "plain", Out: &buf})
+	p.StartChannel("chan-a", 10)
+	p.EventFor("chan-b", "new #7")
+	p.Event("legacy")
+	out := buf.String()
+	if !strings.Contains(out, "[chan-b] new #7\n") {
+		t.Fatalf("EventFor did not use explicit slug: %q", out)
+	}
+	if strings.Contains(out, "[chan-a] new #7") {
+		t.Fatalf("EventFor picked up current channel: %q", out)
+	}
+	if !strings.Contains(out, "[chan-a] legacy\n") {
+		t.Fatalf("Event changed behavior: %q", out)
+	}
+}
+
+func TestConcurrentAccessIsSafe(t *testing.T) {
+	var buf bytes.Buffer
+	p := New(Options{Mode: "plain", Out: &buf})
+	p.StartChannel("a", 10)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			slug := []string{"a", "b", "c", "d"}[i]
+			for j := 0; j < 50; j++ {
+				p.EventFor(slug, "event")
+				p.AddMessages(1)
+				p.SetCounters(int64(j), 0, 0, 0)
+			}
+		}(i)
+	}
+	wg.Wait()
+	p.Close()
+	out := buf.String()
+	for _, slug := range []string{"a", "b", "c", "d"} {
+		if !strings.Contains(out, "["+slug+"] event\n") {
+			t.Fatalf("missing events for %s in output", slug)
+		}
+	}
 }
 
 func TestCloseIdempotent(t *testing.T) {

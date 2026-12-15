@@ -10,7 +10,17 @@ import (
 	"github.com/pravets/tgch_dump/internal/tgclient"
 )
 
+// isolateConfig points the OS config lookup at a fresh temp dir so tests never
+// read the host's real config file.
+func isolateConfig(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
+}
+
 func TestParseDumpArgs(t *testing.T) {
+	isolateConfig(t)
 	t.Setenv("TG_APP_ID", "123")
 	t.Setenv("TG_APP_HASH", "abc")
 	cfg, err := Parse([]string{"dump", "--out", "/tmp/arch", "--media", "--limit", "5", "@pravets_it", "@other"})
@@ -26,12 +36,14 @@ func TestParseDumpArgs(t *testing.T) {
 }
 
 func TestParseRequiresOut(t *testing.T) {
+	isolateConfig(t)
 	if _, err := Parse([]string{"dump", "@x"}); err == nil {
 		t.Fatal("expected error for missing --out")
 	}
 }
 
 func TestRejectsFlagsAfterChannels(t *testing.T) {
+	isolateConfig(t)
 	t.Setenv("TG_APP_ID", "123")
 	t.Setenv("TG_APP_HASH", "abc")
 	_, err := Parse([]string{"dump", "--out", "/tmp/arch", "@a", "--limit", "5"})
@@ -44,12 +56,14 @@ func TestRejectsFlagsAfterChannels(t *testing.T) {
 }
 
 func TestParseUnknownCommand(t *testing.T) {
+	isolateConfig(t)
 	if _, err := Parse([]string{"wat"}); err == nil {
 		t.Fatal("expected error for unknown command")
 	}
 }
 
 func TestParseVerifyNeedsNoCredentials(t *testing.T) {
+	isolateConfig(t)
 	t.Setenv("TG_APP_ID", "")
 	t.Setenv("TG_APP_HASH", "")
 	cfg, err := Parse([]string{"verify", "--out", "/tmp/arch", "@ch"})
@@ -68,6 +82,7 @@ func TestParseVerifyNeedsNoCredentials(t *testing.T) {
 }
 
 func TestParseLoginRequiresSessionDir(t *testing.T) {
+	isolateConfig(t)
 	t.Setenv("TG_APP_ID", "123")
 	t.Setenv("TG_APP_HASH", "abc")
 	if _, err := Parse([]string{"login"}); err == nil {
@@ -90,6 +105,7 @@ func TestParseLoginRequiresSessionDir(t *testing.T) {
 }
 
 func TestParseConfigDefaultsAndOverride(t *testing.T) {
+	isolateConfig(t)
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	os.WriteFile(cfgPath, []byte(`
@@ -134,6 +150,7 @@ dump: {limit: 7, rescan: 33, interval: 77, progress: bar, media: false}
 }
 
 func TestParseVerifyOfflineWithConfig(t *testing.T) {
+	isolateConfig(t)
 	cfg, err := Parse([]string{"verify", "--out", "/tmp/a", "@pravets_it"})
 	if err != nil {
 		t.Fatal(err)
@@ -144,12 +161,14 @@ func TestParseVerifyOfflineWithConfig(t *testing.T) {
 }
 
 func TestParseExplicitMissingConfigErrors(t *testing.T) {
+	isolateConfig(t)
 	if _, err := Parse([]string{"dump", "--config", filepath.Join(t.TempDir(), "nope.yaml"), "--out", "/o", "@a"}); err == nil {
 		t.Fatal("expected error")
 	}
 }
 
 func TestParseProgressDefaultsFromConfigAndFlagOverride(t *testing.T) {
+	isolateConfig(t)
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	os.WriteFile(cfgPath, []byte(`
@@ -183,6 +202,7 @@ dump: {progress: bar}
 }
 
 func TestParseProgressRejectsInvalid(t *testing.T) {
+	isolateConfig(t)
 	t.Setenv("TG_APP_ID", "123")
 	t.Setenv("TG_APP_HASH", "abc")
 	for _, val := range []string{"bogus", "", "bars"} {
@@ -205,6 +225,21 @@ dump: {progress: nope}
 `), 0o600)
 	if _, err := Parse([]string{"dump", "--config", cfgPath}); err == nil {
 		t.Fatal("expected error for invalid progress in config")
+	}
+}
+
+func TestParseEmptyConfigPathErrors(t *testing.T) {
+	isolateConfig(t)
+	t.Setenv("TG_APP_ID", "123")
+	t.Setenv("TG_APP_HASH", "abc")
+	for _, args := range [][]string{
+		{"dump", "--config", "", "--out", "/tmp/arch", "@ch"},
+		{"dump", "--config=", "--out", "/tmp/arch", "@ch"},
+		{"verify", "-config=", "--out", "/tmp/arch", "@ch"},
+	} {
+		if _, err := Parse(args); err == nil {
+			t.Fatalf("expected error for %v", args)
+		}
 	}
 }
 

@@ -578,7 +578,7 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 				haveOld = true
 			}
 		}
-		mediaFiles := map[int64]render.MediaFile{}
+		mediaFiles := map[int64][]render.MediaFile{}
 		var mediaMeta []model.Media
 		if f.WithMedia && f.Media != nil {
 			dl := f.Media
@@ -590,29 +590,28 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 				}
 			}
 			for _, m := range u.msgs {
-				info, ok := media.Extract(m)
-				if !ok {
-					continue
-				}
-				cached := false
-				if _, _, ok := media.Lookup(f.Store.ChannelDir(slug), u.id, info); ok {
-					cached = true
-				}
-				if !cached {
-					f.Progress.FileStart(info.Name, info.Size)
-				}
-				rel, size, err := media.Save(ctx, dl, f.Store.ChannelDir(slug), u.id, info)
-				if !cached {
-					f.Progress.FileDone()
-				}
-				if err != nil {
-					return res, fmt.Errorf("download media %d: %w", info.FileID, err)
-				}
-				mediaFiles[int64(m.ID)] = render.MediaFile{FileID: info.FileID, Kind: info.Kind, Rel: rel, MIME: info.MIME, Size: size}
-				mediaMeta = append(mediaMeta, model.Media{FileID: info.FileID, Type: info.Kind, File: rel2store(rel), MIME: info.MIME, Size: size})
-				if !cached {
-					res.Media++
-					res.Bytes += size
+				for _, info := range media.Extract(m) {
+					cached := false
+					if _, _, ok := media.Lookup(f.Store.ChannelDir(slug), u.id, info); ok {
+						cached = true
+					}
+					if !cached {
+						f.Progress.FileStart(info.Name, info.Size)
+					}
+					rel, size, err := media.Save(ctx, dl, f.Store.ChannelDir(slug), u.id, info)
+					if !cached {
+						f.Progress.FileDone()
+					}
+					if err != nil {
+						return res, fmt.Errorf("download media %d: %w", info.FileID, err)
+					}
+					mf := render.MediaFile{FileID: info.FileID, Kind: info.Kind, Rel: rel, MIME: info.MIME, Size: size}
+					mediaFiles[int64(m.ID)] = append(mediaFiles[int64(m.ID)], mf)
+					mediaMeta = append(mediaMeta, model.Media{FileID: info.FileID, Type: info.Kind, File: rel2store(rel), MIME: info.MIME, Size: size})
+					if !cached {
+						res.Media++
+						res.Bytes += size
+					}
 				}
 			}
 		} else if !f.WithMedia && haveOld && len(oldPost.Media) > 0 {
@@ -621,7 +620,7 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 			// become orphaned and the markdown keeps its media links.
 			msgFileIDs := map[int64]int{}
 			for _, m := range u.msgs {
-				if info, ok := media.Extract(m); ok {
+				for _, info := range media.Extract(m) {
 					if _, dup := msgFileIDs[info.FileID]; !dup {
 						msgFileIDs[info.FileID] = m.ID
 					}
@@ -636,14 +635,16 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 				if !ok && len(u.msgs) > 0 {
 					key = u.msgs[0].ID
 				}
-				mediaFiles[int64(key)] = render.MediaFile{FileID: om.FileID, Kind: om.Type, Rel: rel, MIME: om.MIME, Size: om.Size}
+				mediaFiles[int64(key)] = append(mediaFiles[int64(key)], render.MediaFile{FileID: om.FileID, Kind: om.Type, Rel: rel, MIME: om.MIME, Size: om.Size})
 			}
 			mediaMeta = append(mediaMeta, oldPost.Media...)
 		}
 		ref := func(kind string, id int64) (string, bool) {
-			for _, mf := range mediaFiles {
-				if mf.FileID == id {
-					return mf.Rel, true
+			for _, files := range mediaFiles {
+				for _, mf := range files {
+					if mf.FileID == id {
+						return mf.Rel, true
+					}
 				}
 			}
 			return "", false
@@ -677,12 +678,10 @@ func (f *Fetcher) processUnit(ctx context.Context, slug string, msgs []*tg.Messa
 func (f *Fetcher) mediaReady(slug string, u postUnit) bool {
 	dir := f.Store.ChannelDir(slug)
 	for _, m := range u.msgs {
-		info, ok := media.Extract(m)
-		if !ok {
-			continue
-		}
-		if _, _, ok := media.Lookup(dir, u.id, info); !ok {
-			return false
+		for _, info := range media.Extract(m) {
+			if _, _, ok := media.Lookup(dir, u.id, info); !ok {
+				return false
+			}
 		}
 	}
 	if p, _, err := f.Store.ReadPost(slug, u.id); err == nil {

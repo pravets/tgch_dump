@@ -2,6 +2,7 @@ package render
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -110,7 +111,11 @@ func block(b tg.PageBlockClass, ref MediaRef) string {
 	case *tg.PageBlockOrderedList:
 		var lines []string
 		for i, it := range v.Items {
-			lines = append(lines, fmt.Sprintf("%d. %s", i+1, orderedItem(it, ref)))
+			num := strings.TrimSpace(orderedItemNum(it))
+			if num == "" || num == "0" {
+				num = strconv.Itoa(i + 1)
+			}
+			lines = append(lines, num+". "+orderedItem(it, ref))
 		}
 		return strings.Join(lines, "\n")
 	case *tg.PageBlockBlockquote:
@@ -155,7 +160,20 @@ func block(b tg.PageBlockClass, ref MediaRef) string {
 		}
 		return "<!-- rich embed -->"
 	case *tg.PageBlockEmbedPost:
-		return "> " + RichText(&tg.TextPlain{Text: v.Author + ", " + time.Unix(int64(v.Date), 0).UTC().Format("2006-01-02")}) + "\n>\n> <" + v.URL + ">"
+		var sections []string
+		sections = append(sections,
+			"> "+v.Author+", "+time.Unix(int64(v.Date), 0).UTC().Format("2006-01-02"),
+			"> <"+v.URL+">",
+		)
+		for _, child := range v.Blocks {
+			if s := block(child, ref); s != "" {
+				sections = append(sections, quoteLines(s))
+			}
+		}
+		if c := captionText(v.Caption); c != "" {
+			sections = append(sections, "> _— "+c+"_")
+		}
+		return strings.Join(sections, "\n>\n")
 	case *tg.PageBlockChannel:
 		return fmt.Sprintf("<!-- channel block: %s -->", tlName(v.Channel))
 	case *tg.PageBlockRelatedArticles:
@@ -243,13 +261,23 @@ func mediaGroup(items []tg.PageBlockClass, caption tg.PageCaption, ref MediaRef)
 func listItem(it tg.PageListItemClass, ref MediaRef) string {
 	switch v := it.(type) {
 	case *tg.PageListItemText:
-		return checkbox(v.Checked, RichText(v.Text))
+		return checkbox(v.Checkbox, v.Checked, RichText(v.Text))
 	case *tg.PageListItemBlocks:
 		var parts []string
 		for _, b := range v.Blocks {
 			parts = append(parts, block(b, ref))
 		}
-		return checkbox(v.Checked, strings.Join(parts, " "))
+		return checkbox(v.Checkbox, v.Checked, strings.Join(parts, " "))
+	}
+	return ""
+}
+
+func orderedItemNum(it tg.PageListOrderedItemClass) string {
+	switch v := it.(type) {
+	case *tg.PageListOrderedItemText:
+		return v.Num
+	case *tg.PageListOrderedItemBlocks:
+		return v.Num
 	}
 	return ""
 }
@@ -257,22 +285,37 @@ func listItem(it tg.PageListItemClass, ref MediaRef) string {
 func orderedItem(it tg.PageListOrderedItemClass, ref MediaRef) string {
 	switch v := it.(type) {
 	case *tg.PageListOrderedItemText:
-		return checkbox(v.Checked, RichText(v.Text))
+		return checkbox(v.Checkbox, v.Checked, RichText(v.Text))
 	case *tg.PageListOrderedItemBlocks:
 		var parts []string
 		for _, b := range v.Blocks {
 			parts = append(parts, block(b, ref))
 		}
-		return checkbox(v.Checked, strings.Join(parts, " "))
+		return checkbox(v.Checkbox, v.Checked, strings.Join(parts, " "))
 	}
 	return ""
 }
 
-func checkbox(checked bool, text string) string {
+func checkbox(isCheckbox, checked bool, text string) string {
+	if !isCheckbox {
+		return text
+	}
 	if checked {
 		return "[x] " + text
 	}
-	return text
+	return "[ ] " + text
+}
+
+func quoteLines(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		if l == "" {
+			lines[i] = ">"
+		} else {
+			lines[i] = "> " + l
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func richTable(t *tg.PageBlockTable) string {

@@ -46,6 +46,12 @@ func Run(cfg Config) error {
 	if cfg.Command == "verify" {
 		rc := 0
 		for _, ch := range cfg.Channels {
+			if _, ok := tgclient.ParseInvite(ch); ok {
+				return fmt.Errorf("verify: %q is an invite link; verify works offline and accepts only @username, t.me/<username>, slug, or id<ID>", ch)
+			}
+			if _, ok := tgclient.ParsePrivateChannelID(ch); ok {
+				return fmt.Errorf("verify: %q is a private channel link; verify works offline and accepts only @username, t.me/<username>, slug, or id<ID> (use id<ID> matching the archive directory)", ch)
+			}
 			slug := slugOf(ch)
 			problems := Verify(st, slug)
 			if len(problems) == 0 {

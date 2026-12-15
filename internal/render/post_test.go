@@ -16,7 +16,7 @@ func TestBuildPostAlbumAndMeta(t *testing.T) {
 			GroupedID: 555},
 		{ID: 11, Date: 1700000001, Message: "second", GroupedID: 555},
 	}
-	media := map[int64]MediaFile{10: {FileID: 100, Kind: "photo", Rel: "../media/10/100.jpg"}}
+	media := map[int64][]MediaFile{10: {{FileID: 100, Kind: "photo", Rel: "../media/10/100.jpg"}}}
 	p := BuildPost("pravets_it", msgs, media, nil)
 	if p.ID != 10 || len(p.AlbumIDs) != 2 || p.AlbumIDs[0] != 10 || p.AlbumIDs[1] != 11 {
 		t.Fatalf("bad ids: %+v", p)

@@ -148,29 +148,66 @@ func TestExtractNilMediaDoesNotPanic(t *testing.T) {
 		{ID: 5, Media: (*tg.MessageMediaDocument)(nil)},
 	}
 	for _, m := range cases {
-		info, ok := Extract(m)
-		if ok || info != (Info{}) {
-			t.Fatalf("msg %d: got %+v ok=%v, want zero/false", m.ID, info, ok)
+		infos := Extract(m)
+		if len(infos) != 0 {
+			t.Fatalf("msg %d: got %+v, want none", m.ID, infos)
 		}
 	}
-	if _, ok := Extract(nil); ok {
-		t.Fatal("nil message must return false")
+	if infos := Extract(nil); len(infos) != 0 {
+		t.Fatal("nil message must return none")
 	}
 }
 
 func TestExtractSize(t *testing.T) {
 	doc := &tg.Document{ID: 10, MimeType: "application/octet-stream", Size: 1234, Date: 1, AccessHash: 2}
-	info, ok := Extract(&tg.Message{ID: 1, Media: &tg.MessageMediaDocument{Document: doc}})
-	if !ok || info.Size != 1234 {
-		t.Fatalf("document extract = %+v, ok=%v", info, ok)
+	infos := Extract(&tg.Message{ID: 1, Media: &tg.MessageMediaDocument{Document: doc}})
+	if len(infos) != 1 || infos[0].Size != 1234 {
+		t.Fatalf("document extract = %+v", infos)
 	}
 
 	photo := &tg.Photo{ID: 20, Date: 1, Sizes: []tg.PhotoSizeClass{
 		&tg.PhotoSize{Type: "s", W: 100, H: 100, Size: 500},
 		&tg.PhotoSize{Type: "m", W: 200, H: 200, Size: 1500},
 	}}
-	info, ok = Extract(&tg.Message{ID: 2, Media: &tg.MessageMediaPhoto{Photo: photo}})
-	if !ok || info.Size != 1500 {
-		t.Fatalf("photo extract = %+v, ok=%v", info, ok)
+	infos = Extract(&tg.Message{ID: 2, Media: &tg.MessageMediaPhoto{Photo: photo}})
+	if len(infos) != 1 || infos[0].Size != 1500 {
+		t.Fatalf("photo extract = %+v", infos)
+	}
+}
+
+func TestExtractRichPhotosAndDocuments(t *testing.T) {
+	p1 := &tg.Photo{ID: 101, Date: 1, AccessHash: 1, Sizes: []tg.PhotoSizeClass{
+		&tg.PhotoSize{Type: "m", W: 100, H: 100, Size: 500},
+	}}
+	p2 := &tg.Photo{ID: 102, Date: 1, AccessHash: 2, Sizes: []tg.PhotoSizeClass{
+		&tg.PhotoSize{Type: "x", W: 200, H: 200, Size: 900},
+	}}
+	doc := &tg.Document{
+		ID: 103, Date: 1, AccessHash: 3, MimeType: "application/pdf", Size: 777,
+		Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: "report.pdf"}},
+	}
+	m := &tg.Message{ID: 1, RichMessage: tg.RichMessage{
+		Photos:    []tg.PhotoClass{p1, &tg.PhotoEmpty{ID: 999}, p2},
+		Documents: []tg.DocumentClass{&tg.DocumentEmpty{ID: 998}, doc},
+	}}
+	infos := Extract(m)
+	if len(infos) != 3 {
+		t.Fatalf("got %d infos: %+v", len(infos), infos)
+	}
+	byID := map[int64]Info{}
+	for _, in := range infos {
+		byID[in.FileID] = in
+		if in.Location == nil {
+			t.Fatalf("missing location for %+v", in)
+		}
+	}
+	if in := byID[101]; in.Kind != "photo" || in.Name != "photo101_1970-01-01_00-00-01.jpg" || in.MIME != "image/jpeg" || in.Size != 500 {
+		t.Fatalf("photo 101 = %+v", in)
+	}
+	if in := byID[102]; in.Kind != "photo" || in.Size != 900 {
+		t.Fatalf("photo 102 = %+v", in)
+	}
+	if in := byID[103]; in.Kind != "document" || in.Name != "report.pdf" || in.MIME != "application/pdf" || in.Size != 777 {
+		t.Fatalf("doc 103 = %+v", in)
 	}
 }

@@ -1269,6 +1269,73 @@ func TestSyncMediaProgressCounters(t *testing.T) {
 	}
 }
 
+func TestSyncRichMediaDownloadsAllAttachments(t *testing.T) {
+	s := mustStore(t)
+	p1 := &tg.Photo{ID: 101, Date: 1, AccessHash: 1, Sizes: []tg.PhotoSizeClass{
+		&tg.PhotoSize{Type: "m", W: 100, H: 100, Size: 4},
+	}}
+	p2 := &tg.Photo{ID: 102, Date: 1, AccessHash: 2, Sizes: []tg.PhotoSizeClass{
+		&tg.PhotoSize{Type: "x", W: 200, H: 200, Size: 4},
+	}}
+	doc := &tg.Document{
+		ID: 103, Date: 1, AccessHash: 3, MimeType: "application/pdf", Size: 4,
+		Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: "report.pdf"}},
+	}
+	m := &tg.Message{
+		ID:      7,
+		Message: "rich post",
+		Date:    7,
+		RichMessage: tg.RichMessage{
+			Photos:    []tg.PhotoClass{p1, p2},
+			Documents: []tg.DocumentClass{doc},
+			Blocks: []tg.PageBlockClass{
+				&tg.PageBlockParagraph{Text: &tg.TextPlain{Text: "rich post"}},
+				&tg.PageBlockPhoto{PhotoID: 101},
+				&tg.PageBlockPhoto{PhotoID: 102},
+				&tg.PageBlockDocument{DocumentID: 103},
+			},
+		},
+	}
+	api := &fakeAPI{msgs: []*tg.Message{m}, count: 1}
+	dl := &fakeMediaDL{}
+	f := &Fetcher{API: api, Store: s, Media: dl, WithMedia: true}
+	res, err := f.Sync(context.Background(), "chan", peer(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dl.calls != 3 || res.Media != 3 || res.Bytes != 12 {
+		t.Fatalf("sync = %+v, dl.calls = %d", res, dl.calls)
+	}
+	p, _, err := s.ReadPost("chan", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Media) != 3 {
+		t.Fatalf("post media = %+v, want 3", p.Media)
+	}
+	gotFiles := map[string]bool{}
+	for _, mm := range p.Media {
+		gotFiles[mm.File] = true
+	}
+	for _, want := range []string{"media/7/101.jpg", "media/7/102.jpg", "media/7/103.pdf"} {
+		if !gotFiles[want] {
+			t.Fatalf("missing media frontmatter %q: %+v", want, p.Media)
+		}
+		if _, err := os.Stat(filepath.Join(s.ChannelDir("chan"), want)); err != nil {
+			t.Fatalf("missing downloaded file %s: %v", want, err)
+		}
+	}
+	for _, want := range []string{
+		"![photo](../media/7/101.jpg)",
+		"![photo](../media/7/102.jpg)",
+		"![document](../media/7/103.pdf)",
+	} {
+		if !strings.Contains(p.Body, want) {
+			t.Fatalf("body missing %q:\n%s", want, p.Body)
+		}
+	}
+}
+
 func mustStore(t *testing.T) *store.Store {
 	t.Helper()
 	s, err := store.Open(t.TempDir())

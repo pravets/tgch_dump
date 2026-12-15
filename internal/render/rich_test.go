@@ -44,6 +44,55 @@ func TestRichUnknownBlockMarker(t *testing.T) {
 	}
 }
 
+func TestRichCheckboxUncheckedAndChecked(t *testing.T) {
+	rm := tg.RichMessage{Blocks: []tg.PageBlockClass{
+		&tg.PageBlockList{Items: []tg.PageListItemClass{
+			&tg.PageListItemText{Checkbox: true, Checked: false, Text: &tg.TextPlain{Text: "todo"}},
+			&tg.PageListItemText{Checkbox: true, Checked: true, Text: &tg.TextPlain{Text: "done"}},
+			&tg.PageListItemText{Checkbox: false, Text: &tg.TextPlain{Text: "plain"}},
+		}},
+	}}
+	got := Rich(rm, nil)
+	want := "- [ ] todo\n- [x] done\n- plain"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestRichOrderedListUsesNum(t *testing.T) {
+	rm := tg.RichMessage{Blocks: []tg.PageBlockClass{
+		&tg.PageBlockOrderedList{Items: []tg.PageListOrderedItemClass{
+			&tg.PageListOrderedItemText{Num: "5", Text: &tg.TextPlain{Text: "five"}},
+			&tg.PageListOrderedItemText{Text: &tg.TextPlain{Text: "fallback"}},
+		}},
+	}}
+	got := Rich(rm, nil)
+	want := "5. five\n2. fallback"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestRichEmbedPostIncludesBlocksAndCaption(t *testing.T) {
+	rm := tg.RichMessage{Blocks: []tg.PageBlockClass{
+		&tg.PageBlockEmbedPost{
+			URL:    "https://example.com/post",
+			Author: "Alice",
+			Date:   1700000000,
+			Blocks: []tg.PageBlockClass{
+				&tg.PageBlockParagraph{Text: &tg.TextPlain{Text: "embedded paragraph"}},
+			},
+			Caption: tg.PageCaption{Text: &tg.TextPlain{Text: "embedded caption"}},
+		},
+	}}
+	got := Rich(rm, nil)
+	for _, want := range []string{"Alice", "https://example.com/post", "embedded paragraph", "embedded caption"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
 func TestRichMediaRef(t *testing.T) {
 	rm := tg.RichMessage{
 		Photos: []tg.PhotoClass{&tg.Photo{ID: 777}},

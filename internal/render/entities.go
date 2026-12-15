@@ -11,7 +11,10 @@ import (
 
 type marker struct {
 	pos   int // byte offset
-	order int // 0 = close, 1 = open (closes sort first at a shared position)
+	order int // 0 = close, 1 = line prefix, 2 = open
+	start int // entity start byte offset (for close ordering)
+	end   int // entity end byte offset (for open ordering)
+	seq   int // entity input order (tie breaker)
 	text  string
 }
 
@@ -39,7 +42,7 @@ func Entities(text string, entities []tg.MessageEntityClass) string {
 	u16ToByte[units] = len(text)
 
 	var markers []marker
-	for _, e := range entities {
+	for seq, e := range entities {
 		off, ln := entityRange(e)
 		if off < 0 || ln <= 0 || off+ln > len(u16) {
 			continue
@@ -47,20 +50,51 @@ func Entities(text string, entities []tg.MessageEntityClass) string {
 		startB, endB := u16ToByte[off], u16ToByte[off+ln]
 		open, close := entityMarkup(e)
 		if open != "" {
-			markers = append(markers, marker{startB, 1, open})
+			markers = append(markers, marker{pos: startB, order: 2, start: startB, end: endB, seq: seq, text: open})
 		}
 		if close != "" {
-			markers = append(markers, marker{endB, 0, close})
+			markers = append(markers, marker{pos: endB, order: 0, start: startB, end: endB, seq: seq, text: close})
+		}
+		if _, ok := e.(*tg.MessageEntityBlockquote); ok {
+			// Keep every line of a multi-paragraph quote quoted, including
+			// blank lines (">" alone on an empty line).
+			for i := startB; i < endB; i++ {
+				if text[i] != '\n' || i+1 >= endB {
+					continue
+				}
+				prefix := "> "
+				if text[i+1] == '\n' {
+					prefix = ">"
+				}
+				markers = append(markers, marker{pos: i + 1, order: 1, start: startB, end: endB, seq: seq, text: prefix})
+			}
 		}
 	}
 	if len(markers) == 0 {
 		return text
 	}
 	sort.SliceStable(markers, func(i, j int) bool {
-		if markers[i].pos != markers[j].pos {
-			return markers[i].pos < markers[j].pos
+		a, b := markers[i], markers[j]
+		if a.pos != b.pos {
+			return a.pos < b.pos
 		}
-		return markers[i].order < markers[j].order
+		if a.order != b.order {
+			return a.order < b.order
+		}
+		switch a.order {
+		case 2: // opens: outer (larger end) first, then input order
+			if a.end != b.end {
+				return a.end > b.end
+			}
+			return a.seq < b.seq
+		case 0: // closes: inner (larger start) first, then reverse input order
+			if a.start != b.start {
+				return a.start > b.start
+			}
+			return a.seq > b.seq
+		default:
+			return a.seq < b.seq
+		}
 	})
 
 	var b strings.Builder

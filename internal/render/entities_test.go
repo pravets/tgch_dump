@@ -44,6 +44,51 @@ func TestEntitiesNestedBoldItalic(t *testing.T) {
 	}
 }
 
+func TestEntitiesIdenticalRangeNestedCloseLIFO(t *testing.T) {
+	ents := []tg.MessageEntityClass{
+		&tg.MessageEntityBold{Offset: 0, Length: 3},
+		&tg.MessageEntityItalic{Offset: 0, Length: 3},
+	}
+	got := Entities("abc", ents)
+	if got != "**_abc_**" {
+		t.Fatalf("got %q, want %q", got, "**_abc_**")
+	}
+}
+
+func TestEntitiesNestedRangeCloseLIFO(t *testing.T) {
+	// Outer bold 0..6, inner italic 0..3.
+	ents := []tg.MessageEntityClass{
+		&tg.MessageEntityBold{Offset: 0, Length: 6},
+		&tg.MessageEntityItalic{Offset: 0, Length: 3},
+	}
+	got := Entities("abcdef", ents)
+	if got != "**_abc_def**" {
+		t.Fatalf("got %q, want %q", got, "**_abc_def**")
+	}
+
+	// Outer bold 0..6, inner italic 2..6: closes at the same end must be
+	// emitted inner-first (_ then **).
+	ents = []tg.MessageEntityClass{
+		&tg.MessageEntityBold{Offset: 0, Length: 6},
+		&tg.MessageEntityItalic{Offset: 2, Length: 4},
+	}
+	got = Entities("abcdef", ents)
+	if got != "**ab_cdef_**" {
+		t.Fatalf("got %q, want %q", got, "**ab_cdef_**")
+	}
+}
+
+func TestEntitiesBlockquoteMultilinePrefixesEveryLine(t *testing.T) {
+	ents := []tg.MessageEntityClass{
+		&tg.MessageEntityBlockquote{Offset: 0, Length: 13},
+	}
+	got := Entities("first\n\nsecond", ents)
+	want := "\n> first\n>\n> second\n"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestEntitiesMarkupTable(t *testing.T) {
 	tests := []struct {
 		name     string

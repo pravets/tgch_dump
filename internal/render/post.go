@@ -40,7 +40,7 @@ func Reactions(m *tg.Message) []model.Reaction {
 	return out
 }
 
-func BuildPost(source string, msgs []*tg.Message, media map[int64]MediaFile, ref MediaRef) model.Post {
+func BuildPost(source string, msgs []*tg.Message, media map[int64][]MediaFile, ref MediaRef) model.Post {
 	var p model.Post
 	if len(msgs) == 0 {
 		return p
@@ -74,15 +74,21 @@ func BuildPost(source string, msgs []*tg.Message, media map[int64]MediaFile, ref
 		default:
 			part = Entities(m.Message, m.Entities)
 		}
-		if mf, ok := media[int64(m.ID)]; ok && !seenMedia[mf.FileID] {
-			seenMedia[mf.FileID] = true
-			p.Media = append(p.Media, model.Media{FileID: mf.FileID, Type: mf.Kind, File: strings.TrimPrefix(mf.Rel, "../"), MIME: mf.MIME, Size: mf.Size})
-			// classic-медиа без rich-блока: ссылку добавляем в тело
-			if m.RichMessage.Zero() && !strings.Contains(part, mf.Rel) {
-				if part != "" {
-					part += "\n\n"
+		if files := media[int64(m.ID)]; len(files) > 0 {
+			for _, mf := range files {
+				if seenMedia[mf.FileID] {
+					continue
 				}
-				part += "![" + mf.Kind + "](" + mf.Rel + ")"
+				seenMedia[mf.FileID] = true
+				p.Media = append(p.Media, model.Media{FileID: mf.FileID, Type: mf.Kind, File: strings.TrimPrefix(mf.Rel, "../"), MIME: mf.MIME, Size: mf.Size})
+				// Classic-медиа и rich-вложения без ссылки в блоках: ссылку
+				// добавляем в тело, если её ещё нет.
+				if !strings.Contains(part, mf.Rel) {
+					if part != "" {
+						part += "\n\n"
+					}
+					part += "![" + mf.Kind + "](" + mf.Rel + ")"
+				}
 			}
 		}
 		if strings.TrimSpace(part) != "" {

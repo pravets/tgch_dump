@@ -61,6 +61,19 @@ func TestRunVerifyOffline(t *testing.T) {
 	}
 }
 
+func TestVerifyInviteLinkErrorsClearlyOffline(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := Parse([]string{"verify", "--out", dir, "https://t.me/+AbCdEf"})
+	if err != nil {
+		t.Fatalf("parse verify invite: %v", err)
+	}
+	if err := Run(cfg); err == nil {
+		t.Fatal("expected invite link to be rejected by offline verify")
+	} else if !strings.Contains(err.Error(), "invite") || !strings.Contains(err.Error(), "offline") {
+		t.Fatalf("unclear invite error: %v", err)
+	}
+}
+
 func TestVerifyNonexistentSlug(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := store.Open(dir)

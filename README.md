@@ -38,7 +38,7 @@ export TG_APP_HASH=...
 ### dump
 
 ```bash
-./bin/tgch_dump dump @pravets_it --out /path/archive
+./bin/tgch_dump dump --out /path/archive @pravets_it
 ```
 
 Синхронизирует канал: докачивает новые сообщения, обновляет изменённые, помечает удалённые (`deleted: true` и `#deleted` в markdown). Повторный запуск без изменений даёт `added=0 updated=0 deleted=0`.
@@ -52,7 +52,7 @@ export TG_APP_HASH=...
 ### daemon
 
 ```bash
-./bin/tgch_dump daemon @pravets_it --out /path/archive
+./bin/tgch_dump daemon --out /path/archive @pravets_it
 ```
 
 Сначала делает начальную синхронизацию, затем слушает live-обновления канала и периодически пересканирует хвост (`--interval`, секунды, по умолчанию 600; `--rescan` — окно). Запускается до сигнала отмены.
@@ -60,7 +60,7 @@ export TG_APP_HASH=...
 ### verify
 
 ```bash
-./bin/tgch_dump verify @pravets_it --out /path/archive
+./bin/tgch_dump verify --out /path/archive @pravets_it
 ```
 
 Проверяет целостность архива **полностью офлайн**: Telegram-клиент, сессия и `TG_APP_ID`/`TG_APP_HASH` не нужны. Проверяются frontmatter `id`, соответствие `.json` хешу из `state.json` (правки/удаления не считаются ошибкой, если хеш обновлён) и наличие файлов медиа. Выводит `ok` по каналу или список проблем и завершается с ненулевым кодом при ошибках.

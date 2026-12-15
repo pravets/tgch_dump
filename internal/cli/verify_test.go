@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/pravets/tgch_dump/internal/store"
@@ -57,5 +58,89 @@ func TestRunVerifyOffline(t *testing.T) {
 	}
 	if err := Run(cfg); err == nil {
 		t.Fatal("expected verify to fail on missing raw json")
+	}
+}
+
+func TestVerifyNonexistentSlug(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := store.Open(dir)
+	problems := Verify(s, "nope")
+	if len(problems) == 0 {
+		t.Fatal("expected problems for nonexistent slug")
+	}
+	if !strings.Contains(problems[0], "state.json missing") {
+		t.Fatalf("unexpected problem: %v", problems)
+	}
+}
+
+func TestVerifyMissingState(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := store.Open(dir)
+	chDir := s.ChannelDir("ch")
+	os.MkdirAll(filepath.Join(chDir, "posts"), 0o755)
+	os.WriteFile(filepath.Join(chDir, "posts", "1.md"), []byte("---\nid: 1\ndate: 2026-01-01T00:00:00Z\nsource: ch\n---\n\nhi\n"), 0o644)
+
+	problems := Verify(s, "ch")
+	if len(problems) == 0 {
+		t.Fatal("expected missing state.json to be reported")
+	}
+	if !strings.Contains(problems[0], "state.json missing") {
+		t.Fatalf("unexpected problem: %v", problems)
+	}
+}
+
+func TestVerifyStateHasMissingPost(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := store.Open(dir)
+	chDir := s.ChannelDir("ch")
+	os.MkdirAll(filepath.Join(chDir, "posts"), 0o755)
+	os.WriteFile(filepath.Join(chDir, "posts", "1.md"), []byte("---\nid: 1\ndate: 2026-01-01T00:00:00Z\nsource: ch\n---\n\nhi\n"), 0o644)
+	os.WriteFile(filepath.Join(chDir, "posts", "1.json"), []byte(`[{"@type":"message","id":1}]`), 0o644)
+	h := sha256Hex([]byte(`[{"@type":"message","id":1}]`))
+	st := store.State{SchemaVersion: 1, LastMessageID: 2, Hashes: map[string]string{
+		"1": h,
+		"2": h,
+	}}
+	data, _ := json.Marshal(st)
+	os.WriteFile(filepath.Join(chDir, "state.json"), data, 0o644)
+
+	problems := Verify(s, "ch")
+	if len(problems) == 0 {
+		t.Fatal("expected state hash entry for missing post to be reported")
+	}
+	found := false
+	for _, p := range problems {
+		if strings.Contains(p, "post 2 listed in state") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("unexpected problems: %v", problems)
+	}
+}
+
+func TestVerifyPostWithoutHashEntry(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := store.Open(dir)
+	chDir := s.ChannelDir("ch")
+	os.MkdirAll(filepath.Join(chDir, "posts"), 0o755)
+	os.WriteFile(filepath.Join(chDir, "posts", "1.md"), []byte("---\nid: 1\ndate: 2026-01-01T00:00:00Z\nsource: ch\n---\n\nhi\n"), 0o644)
+	os.WriteFile(filepath.Join(chDir, "posts", "1.json"), []byte(`[{"@type":"message","id":1}]`), 0o644)
+	st := store.State{SchemaVersion: 1, LastMessageID: 1, Hashes: map[string]string{}}
+	data, _ := json.Marshal(st)
+	os.WriteFile(filepath.Join(chDir, "state.json"), data, 0o644)
+
+	problems := Verify(s, "ch")
+	if len(problems) == 0 {
+		t.Fatal("expected unindexed post to be reported")
+	}
+	found := false
+	for _, p := range problems {
+		if strings.Contains(p, "not indexed in state") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("unexpected problems: %v", problems)
 	}
 }

@@ -1,0 +1,135 @@
+package render
+
+import (
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+
+	"github.com/gotd/td/tg"
+)
+
+type marker struct {
+	pos   int // byte offset
+	order int // 0 = close, 1 = open (closes sort first at a shared position)
+	text  string
+}
+
+// Entities renders Telegram message text with classic entities into Markdown.
+// Telegram entity offsets/lengths are in UTF-16 code units.
+func Entities(text string, entities []tg.MessageEntityClass) string {
+	if len(entities) == 0 {
+		return text
+	}
+
+	// Map UTF-16 code-unit offsets to byte offsets in text.
+	u16 := utf16.Encode([]rune(text))
+	u16ToByte := make([]int, len(u16)+1)
+	units := 0
+	for i, r := range text {
+		n := 1
+		if r > 0xFFFF {
+			n = 2
+		}
+		for k := 0; k < n; k++ {
+			u16ToByte[units+k] = i
+		}
+		units += n
+	}
+	u16ToByte[units] = len(text)
+
+	var markers []marker
+	for _, e := range entities {
+		off, ln := entityRange(e)
+		if off < 0 || ln <= 0 || off+ln > len(u16) {
+			continue
+		}
+		startB, endB := u16ToByte[off], u16ToByte[off+ln]
+		open, close := entityMarkup(text[startB:endB], e)
+		if open != "" {
+			markers = append(markers, marker{startB, 1, open})
+		}
+		if close != "" {
+			markers = append(markers, marker{endB, 0, close})
+		}
+	}
+	if len(markers) == 0 {
+		return text
+	}
+	sort.SliceStable(markers, func(i, j int) bool {
+		if markers[i].pos != markers[j].pos {
+			return markers[i].pos < markers[j].pos
+		}
+		return markers[i].order < markers[j].order
+	})
+
+	var b strings.Builder
+	pos := 0
+	mi := 0
+	for pos <= len(text) {
+		for mi < len(markers) && markers[mi].pos == pos {
+			b.WriteString(markers[mi].text)
+			mi++
+		}
+		if pos == len(text) {
+			break
+		}
+		b.WriteByte(text[pos])
+		pos++
+	}
+	return b.String()
+}
+
+func entityRange(e tg.MessageEntityClass) (int, int) {
+	switch v := e.(type) {
+	case *tg.MessageEntityBold:
+		return v.Offset, v.Length
+	case *tg.MessageEntityItalic:
+		return v.Offset, v.Length
+	case *tg.MessageEntityUnderline:
+		return v.Offset, v.Length
+	case *tg.MessageEntityStrike:
+		return v.Offset, v.Length
+	case *tg.MessageEntityCode:
+		return v.Offset, v.Length
+	case *tg.MessageEntityPre:
+		return v.Offset, v.Length
+	case *tg.MessageEntitySpoiler:
+		return v.Offset, v.Length
+	case *tg.MessageEntityTextURL:
+		return v.Offset, v.Length
+	case *tg.MessageEntityCustomEmoji:
+		return v.Offset, v.Length
+	case *tg.MessageEntityBlockquote:
+		return v.Offset, v.Length
+	default:
+		return 0, 0
+	}
+}
+
+func entityMarkup(slice string, e tg.MessageEntityClass) (open, close string) {
+	switch v := e.(type) {
+	case *tg.MessageEntityBold:
+		return "**", "**"
+	case *tg.MessageEntityItalic:
+		return "_", "_"
+	case *tg.MessageEntityUnderline:
+		return "<u>", "</u>"
+	case *tg.MessageEntityStrike:
+		return "~~", "~~"
+	case *tg.MessageEntityCode:
+		return "`", "`"
+	case *tg.MessageEntityPre:
+		return "```" + v.Language + "\n", "\n```"
+	case *tg.MessageEntitySpoiler:
+		return "||", "||"
+	case *tg.MessageEntityTextURL:
+		return "[", "](" + v.URL + ")"
+	case *tg.MessageEntityCustomEmoji:
+		return "", " <!-- custom_emoji document_id=" + strconv.FormatInt(v.DocumentID, 10) + " -->"
+	case *tg.MessageEntityBlockquote:
+		return "\n> ", "\n"
+	default:
+		return "", ""
+	}
+}

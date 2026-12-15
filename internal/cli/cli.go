@@ -59,10 +59,13 @@ func Parse(args []string) (Config, error) {
 	if cfg.SessionDir == "" && cfg.Out != "" {
 		cfg.SessionDir = cfg.Out + "/.session"
 	}
+	if cfg.Command == "login" && cfg.SessionDir == "" {
+		return cfg, errors.New("login requires --session or --out")
+	}
 	if cfg.Command != "login" && len(cfg.Channels) == 0 {
 		return cfg, errors.New("at least one channel is required")
 	}
-	if cfg.AppID == 0 || cfg.AppHash == "" {
+	if cfg.Command != "verify" && (cfg.AppID == 0 || cfg.AppHash == "") {
 		return cfg, errors.New("api_id/api_hash are required (--app-id/--app-hash or TG_APP_ID/TG_APP_HASH)")
 	}
 	return cfg, nil

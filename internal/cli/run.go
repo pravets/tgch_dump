@@ -1,5 +1,140 @@
 package cli
 
-import "errors"
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
-func Run(cfg Config) error { return errors.New("not implemented") }
+	"github.com/gotd/td/telegram/downloader"
+	"github.com/gotd/td/tg"
+
+	"github.com/pravets/tgch_dump/internal/fetch"
+	"github.com/pravets/tgch_dump/internal/media"
+	"github.com/pravets/tgch_dump/internal/store"
+	"github.com/pravets/tgch_dump/internal/tgclient"
+)
+
+func Run(cfg Config) error {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	if cfg.Command == "login" {
+		if cfg.SessionDir == "" {
+			return fmt.Errorf("--session or --out is required for login")
+		}
+		u, err := tgclient.Open(ctx, tgclient.Options{
+			AppID: cfg.AppID, AppHash: cfg.AppHash, SessionDir: cfg.SessionDir,
+			Phone: cfg.Phone, Password: cfg.Password, Login: true,
+		})
+		if err != nil {
+			return err
+		}
+		defer u.Close()
+		fmt.Fprintln(os.Stderr, "logged in as", u.Self().Username)
+		return nil
+	}
+
+	st, err := store.Open(cfg.Out)
+	if err != nil {
+		return err
+	}
+
+	if cfg.Command == "verify" {
+		rc := 0
+		for _, ch := range cfg.Channels {
+			slug := slugOf(ch)
+			problems := Verify(st, slug)
+			if len(problems) == 0 {
+				fmt.Printf("%s: ok\n", slug)
+				continue
+			}
+			rc = 1
+			for _, p := range problems {
+				fmt.Printf("%s: %s\n", slug, p)
+			}
+		}
+		if rc != 0 {
+			return fmt.Errorf("archive has problems")
+		}
+		return nil
+	}
+
+	disp := tg.NewUpdateDispatcher()
+	u, err := tgclient.Open(ctx, tgclient.Options{
+		AppID: cfg.AppID, AppHash: cfg.AppHash, SessionDir: cfg.SessionDir,
+		Phone: cfg.Phone, Password: cfg.Password, Handler: disp,
+	})
+	if err != nil {
+		return err
+	}
+	defer u.Close()
+
+	fetcher := &fetch.Fetcher{
+		API:       u.API(),
+		Store:     st,
+		Media:     media.GotdDownloader{DL: downloader.NewDownloader(), API: u.API()},
+		WithMedia: cfg.Media,
+	}
+
+	type resolved struct {
+		ch   tgclient.Channel
+		slug string
+	}
+	var targets []resolved
+	for _, target := range cfg.Channels {
+		ch, err := tgclient.Resolve(ctx, u, target)
+		if err != nil {
+			return err
+		}
+		slug := tgclient.Slug(ch)
+		targets = append(targets, resolved{ch, slug})
+		if _, err := st.LoadState(slug); err != nil {
+			return err
+		}
+	}
+
+	if cfg.Command == "dump" {
+		for _, t := range targets {
+			res, err := fetcher.Sync(ctx, t.slug, t.ch.Peer.InputPeer(), cfg.Limit)
+			if err != nil {
+				return fmt.Errorf("%s: %w", t.slug, err)
+			}
+			fmt.Printf("%s: added=%d updated=%d deleted=%d\n", t.slug, res.Added, res.Updated, res.Deleted)
+		}
+		return nil
+	}
+
+	if cfg.Command == "daemon" {
+		d := &fetch.Daemon{
+			Fetcher:  fetcher,
+			Watched:  map[int64]fetch.Watched{},
+			Interval: time.Duration(cfg.Interval) * time.Second,
+		}
+		for _, t := range targets {
+			d.Watched[t.ch.ID] = fetch.Watched{Slug: t.slug, ChannelID: t.ch.ID, Peer: t.ch.Peer.InputPeer()}
+			res, err := fetcher.Sync(ctx, t.slug, t.ch.Peer.InputPeer(), 0)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("%s: initial added=%d updated=%d deleted=%d\n", t.slug, res.Added, res.Updated, res.Deleted)
+		}
+		d.RegisterHandlers(&disp)
+		go d.RunRescanLoop(ctx, cfg.Rescan)
+		return u.Wait(ctx)
+	}
+	return fmt.Errorf("unhandled command %s", cfg.Command)
+}
+
+func slugOf(s string) string {
+	// verify принимает slug (username) без резолва в сеть
+	trimmed := s
+	for _, p := range []string{"@", "https://t.me/", "t.me/"} {
+		if len(trimmed) > len(p) && trimmed[:len(p)] == p {
+			trimmed = trimmed[len(p):]
+		}
+	}
+	return trimmed
+}

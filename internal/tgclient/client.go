@@ -31,9 +31,13 @@ func Open(ctx context.Context, o Options) (*user.User, error) {
 	if o.AppID == 0 || o.AppHash == "" {
 		return nil, fmt.Errorf("api_id and api_hash are required")
 	}
+	if o.SessionDir == "" {
+		return nil, fmt.Errorf("session dir is required (--session or --out)")
+	}
 	if err := os.MkdirAll(o.SessionDir, 0o700); err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(o.SessionDir, 0o700)
 	phone := o.Phone
 	if phone == "" {
 		phone = os.Getenv("TG_PHONE")
@@ -47,7 +51,19 @@ func Open(ctx context.Context, o Options) (*user.User, error) {
 		return prompt("code: ")
 	})
 	if o.Login {
+		if phone == "" {
+			var err error
+			if phone, err = prompt("phone: "); err != nil {
+				return nil, err
+			}
+		}
 		pass := o.Password
+		if pass == "" {
+			var err error
+			if pass, err = prompt("2fa password (empty if none): "); err != nil {
+				return nil, err
+			}
+		}
 		uopts.Auth = user.Phone(auth.Constant(phone, pass, codeFn), auth.SendCodeOptions{})
 	}
 	u, err := user.New(o.AppID, o.AppHash, uopts)

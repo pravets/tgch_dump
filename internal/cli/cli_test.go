@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -84,6 +86,66 @@ func TestParseLoginRequiresSessionDir(t *testing.T) {
 	}
 	if cfg.SessionDir != "/tmp/arch/.session" {
 		t.Fatalf("expected session under --out, got %q", cfg.SessionDir)
+	}
+}
+
+func TestParseConfigDefaultsAndOverride(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	os.WriteFile(cfgPath, []byte(`
+telegram: {api_id: 111, api_hash: "cfg"}
+out: /cfg/out
+channels: ["@fromcfg"]
+dump: {limit: 7, rescan: 33, interval: 77, progress: bar, media: false}
+`), 0o600)
+	t.Setenv("TG_APP_HASH", "")
+	t.Setenv("TG_APP_ID", "")
+	cfg, err := Parse([]string{"dump", "--config", cfgPath, "--limit", "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AppID != 111 || cfg.AppHash != "cfg" || cfg.Out != "/cfg/out" {
+		t.Fatalf("config not applied: %+v", cfg)
+	}
+	if cfg.Limit != 2 || cfg.Rescan != 33 || cfg.Interval != 77 || cfg.Progress != "bar" || cfg.Media {
+		t.Fatalf("precedence wrong: %+v", cfg)
+	}
+	if len(cfg.Channels) != 1 || cfg.Channels[0] != "@fromcfg" {
+		t.Fatalf("channels: %+v", cfg.Channels)
+	}
+	// CLI positional channels override config channels
+	cfg, err = Parse([]string{"dump", "--config", cfgPath, "--out", "/x", "@cli"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Channels) != 1 || cfg.Channels[0] != "@cli" {
+		t.Fatalf("channels override: %+v", cfg.Channels)
+	}
+	// ENV beats config, flag beats ENV
+	t.Setenv("TG_APP_ID", "222")
+	cfg, err = Parse([]string{"dump", "--config", cfgPath})
+	if err != nil || cfg.AppID != 222 {
+		t.Fatalf("env precedence: %+v err=%v", cfg, err)
+	}
+	cfg, err = Parse([]string{"dump", "--config", cfgPath, "--app-id", "333"})
+	if err != nil || cfg.AppID != 333 {
+		t.Fatalf("flag precedence: %+v err=%v", cfg, err)
+	}
+}
+
+func TestParseVerifyOfflineWithConfig(t *testing.T) {
+	cfg, err := Parse([]string{"verify", "--out", "/tmp/a", "@pravets_it"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Command != "verify" {
+		t.Fatalf("cfg: %+v", cfg)
+	}
+}
+
+func TestParseExplicitMissingConfigErrors(t *testing.T) {
+	if _, err := Parse([]string{"dump", "--config", filepath.Join(t.TempDir(), "nope.yaml"), "--out", "/o", "@a"}); err == nil {
+		t.Fatal("expected error")
 	}
 }
 

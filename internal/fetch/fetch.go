@@ -291,13 +291,15 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 	if err != nil {
 		return res, fmt.Errorf("rescan history: %w", err)
 	}
-	msgs := toMessages(resultMessages(resp))
+	rawMsgs := resultMessages(resp)
+	msgs := toMessages(rawMsgs)
 	units := unitsOf(msgs)
 	seen := map[int]bool{}
 	for _, u := range units {
 		// альбом целиком (даже если в окне оказался один его элемент):
 		// неполный альбом пропускаем и помечаем все его id как увиденные,
-		// чтобы sweep удаления его не тронул
+		// чтобы sweep удаления его не тронул; у полного альбома виден только
+		// u.id, чтобы устаревшие фрагменты под id членов альбома вычищались
 		isAlbum := false
 		for _, m := range u.msgs {
 			if groupedID(m) != 0 {
@@ -307,10 +309,10 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 		}
 		if isAlbum {
 			ids, complete := f.albumIDs(ctx, ip, u)
-			for _, id := range ids {
-				seen[id] = true
-			}
 			if !complete {
+				for _, id := range ids {
+					seen[id] = true
+				}
 				continue
 			}
 		}
@@ -331,11 +333,8 @@ func (f *Fetcher) Rescan(ctx context.Context, slug string, ip tg.InputPeerClass,
 		res.Updated += r.Updated
 	}
 	// исчезнувшие посты в окне => deleted
-	oldest := 0
-	if len(msgs) > 0 {
-		oldest = msgs[len(msgs)-1].ID
-	}
-	complete := len(msgs) < window
+	oldest := rawLastID(rawMsgs)
+	complete := len(rawMsgs) < window
 	for idStr := range st.Hashes {
 		var id int
 		if _, err := fmt.Sscan(idStr, &id); err != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
+	"github.com/pravets/tgch_dump/internal/model"
 	"github.com/pravets/tgch_dump/internal/store"
 )
 
@@ -463,6 +464,89 @@ func TestSyncPersistsWatermarkMidLoop(t *testing.T) {
 	}
 	if seenLast != 5 {
 		t.Fatalf("mid-sync persisted LastMessageID = %d, want 5", seenLast)
+	}
+}
+
+func TestRescanDeletesStaleAlbumFragmentPost(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m12 := &tg.Message{ID: 12, GroupedID: 9, Message: "c", Date: 12}
+	m11 := &tg.Message{ID: 11, GroupedID: 9, Message: "b", Date: 11}
+	m10 := &tg.Message{ID: 10, GroupedID: 9, Message: "a", Date: 10}
+	api := &fakeAPI{msgs: []*tg.Message{m12, m11, m10}}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a stale fragment post stored under a non-min album member ID.
+	stale := model.Post{ID: 11, Source: "chan", Date: time.Unix(11, 0).UTC(), Body: "stale fragment"}
+	if err := s.WritePost("chan", stale, []byte(`[]`)); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.LoadState("chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Hashes["11"] = "stale"
+	if err := s.SaveState("chan", st); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := f.Rescan(context.Background(), "chan", peer(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 0 || res.Updated != 0 || res.Deleted != 1 {
+		t.Fatalf("rescan = %+v", res)
+	}
+	p11, _, err := s.ReadPost("chan", 11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p11.Deleted || !strings.Contains(p11.Body, "#deleted") {
+		t.Fatalf("stale fragment post = %+v", p11)
+	}
+	p10, _, err := s.ReadPost("chan", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p10.Deleted {
+		t.Fatal("complete album post 10 was deleted")
+	}
+}
+
+func TestRescanCompletenessCountsRawServiceMessages(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m12 := msg(12, "twelve")
+	svc11 := &tg.MessageService{ID: 11}
+	m10 := msg(10, "ten")
+	api := &fakeAPI{items: []tg.MessageClass{m12, svc11, m10}}
+	f := &Fetcher{API: api, Store: s}
+	if _, err := f.Sync(context.Background(), "chan", peer(), 0); err != nil {
+		t.Fatal(err)
+	}
+	// Window of 2 raw messages is [m12, svc11], full, so post 10 is older
+	// than the window and must not be swept.
+	res, err := f.Rescan(context.Background(), "chan", peer(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res != (SyncResult{}) {
+		t.Fatalf("rescan = %+v", res)
+	}
+	p10, _, err := s.ReadPost("chan", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p10.Deleted {
+		t.Fatal("post 10 older than full raw window was marked deleted")
 	}
 }
 

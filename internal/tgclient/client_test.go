@@ -6,10 +6,13 @@ import (
 	"errors"
 	"io"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gotd/td/telegram"
 )
 
 func TestOpenRequiresSessionDir(t *testing.T) {
@@ -28,6 +31,48 @@ func TestOpenRequiresAPI(t *testing.T) {
 	}
 	if _, err := Open(context.Background(), Options{AppID: 1, SessionDir: t.TempDir()}); err == nil {
 		t.Fatal("expected error for missing api_hash")
+	}
+}
+
+func TestBuildTelegramOptionsNoProxy(t *testing.T) {
+	opts, err := buildTelegramOptions(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.Resolver != nil {
+		t.Fatalf("unexpected resolver without proxy: %T", opts.Resolver)
+	}
+	if !reflect.DeepEqual(opts, telegram.Options{}) {
+		t.Fatalf("expected zero telegram.Options, got %+v", opts)
+	}
+}
+
+func TestBuildTelegramOptionsProxyValid(t *testing.T) {
+	for _, secret := range []string{
+		"00112233445566778899aabbccddeeff",
+		"dd00112233445566778899aabbccddeeff",
+		"ee00112233445566778899aabbccddeeff",
+		"ee00112233445566778899aabbccddeeff6578616d706c652e636f6d",
+	} {
+		opts, err := buildTelegramOptions(Options{ProxyAddr: "proxy.example.com:443", ProxySecret: secret})
+		if err != nil {
+			t.Fatalf("secret %q: %v", secret, err)
+		}
+		if opts.Resolver == nil {
+			t.Fatalf("secret %q: expected non-nil resolver", secret)
+		}
+	}
+}
+
+func TestBuildTelegramOptionsProxyErrors(t *testing.T) {
+	if _, err := buildTelegramOptions(Options{ProxyAddr: "proxy.example.com:443", ProxySecret: "zzzz"}); err == nil {
+		t.Fatal("expected error for invalid secret hex")
+	}
+	if _, err := buildTelegramOptions(Options{ProxyAddr: "proxy.example.com:443"}); err == nil {
+		t.Fatal("expected error for addr without secret")
+	}
+	if _, err := buildTelegramOptions(Options{ProxySecret: "dd00112233445566778899aabbccddeeff"}); err == nil {
+		t.Fatal("expected error for secret without addr")
 	}
 }
 

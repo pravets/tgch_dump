@@ -25,12 +25,18 @@ type Dump struct {
 	Progress string `yaml:"progress"`
 }
 
+type Proxy struct {
+	Addr   string `yaml:"addr"`
+	Secret string `yaml:"secret"`
+}
+
 type Config struct {
 	Telegram   Telegram `yaml:"telegram"`
 	SessionDir string   `yaml:"session_dir"`
 	Out        string   `yaml:"out"`
 	Channels   []string `yaml:"channels"`
 	Dump       Dump     `yaml:"dump"`
+	Proxy      Proxy    `yaml:"proxy"`
 }
 
 func Default() Config {

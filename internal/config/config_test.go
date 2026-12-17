@@ -12,6 +12,26 @@ func TestDefault(t *testing.T) {
 	if !c.MediaEnabled() || c.Dump.Rescan != 100 || c.Dump.Interval != 600 || c.Dump.Progress != "auto" {
 		t.Fatalf("bad defaults: %+v", c)
 	}
+	if c.Proxy.Addr != "" || c.Proxy.Secret != "" {
+		t.Fatalf("proxy defaults must be empty: %+v", c.Proxy)
+	}
+}
+
+func TestLoadProxy(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.yaml")
+	os.WriteFile(p, []byte(`
+proxy:
+  addr: "proxy.example.com:443"
+  secret: "dd0123456789abcdef0123456789abcdef"
+`), 0o600)
+	c, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Proxy.Addr != "proxy.example.com:443" || c.Proxy.Secret != "dd0123456789abcdef0123456789abcdef" {
+		t.Fatalf("proxy: %+v", c.Proxy)
+	}
 }
 
 func TestLoadYAML(t *testing.T) {

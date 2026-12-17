@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/hex"
 	"errors"
 	"flag"
 	"os"
@@ -10,19 +11,21 @@ import (
 )
 
 type Config struct {
-	Command    string
-	Out        string
-	SessionDir string
-	AppID      int
-	AppHash    string
-	Phone      string
-	Password   string
-	Media      bool
-	Limit      int
-	Rescan     int
-	Interval   int // seconds between rescans in daemon
-	Progress   string
-	Channels   []string
+	Command     string
+	Out         string
+	SessionDir  string
+	AppID       int
+	AppHash     string
+	Phone       string
+	Password    string
+	Media       bool
+	Limit       int
+	Rescan      int
+	Interval    int // seconds between rescans in daemon
+	Progress    string
+	Channels    []string
+	ProxyAddr   string
+	ProxySecret string
 }
 
 var Commands = map[string]bool{"login": true, "dump": true, "daemon": true, "verify": true}
@@ -59,6 +62,8 @@ func Parse(args []string) (Config, error) {
 	fs.IntVar(&cfg.Rescan, "rescan", scfg.Dump.Rescan, "trailing messages re-checked for edits/deletes")
 	fs.IntVar(&cfg.Interval, "interval", scfg.Dump.Interval, "daemon rescan interval in seconds")
 	fs.StringVar(&cfg.Progress, "progress", scfg.Dump.Progress, "progress output mode")
+	fs.StringVar(&cfg.ProxyAddr, "proxy", scfg.Proxy.Addr, "MTProto proxy address host:port")
+	fs.StringVar(&cfg.ProxySecret, "proxy-secret", scfg.Proxy.Secret, "MTProto proxy secret (hex from tg://proxy link)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return cfg, err
 	}
@@ -110,6 +115,16 @@ func Parse(args []string) (Config, error) {
 	}
 	if cfg.Command != "verify" && (cfg.AppID == 0 || cfg.AppHash == "") {
 		return cfg, errors.New("api_id/api_hash are required (--app-id/--app-hash or TG_APP_ID/TG_APP_HASH)")
+	}
+	cfg.ProxyAddr = strings.TrimSpace(cfg.ProxyAddr)
+	cfg.ProxySecret = strings.TrimSpace(cfg.ProxySecret)
+	if (cfg.ProxyAddr == "") != (cfg.ProxySecret == "") {
+		return cfg, errors.New("--proxy and --proxy-secret must be set together")
+	}
+	if cfg.ProxySecret != "" {
+		if _, err := hex.DecodeString(cfg.ProxySecret); err != nil {
+			return cfg, errors.New("invalid --proxy-secret: must be valid hex (from tg://proxy link)")
+		}
 	}
 	cfg.Progress = strings.ToLower(strings.TrimSpace(cfg.Progress))
 	switch cfg.Progress {

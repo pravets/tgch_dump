@@ -3,6 +3,7 @@ package tgclient
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"strings"
@@ -10,22 +11,47 @@ import (
 
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
+	"github.com/gotd/td/telegram/dcs"
 	"github.com/gotd/td/telegram/user"
 	"github.com/gotd/td/tg"
 )
 
 type Options struct {
-	AppID      int
-	AppHash    string
-	SessionDir string
-	Phone      string
-	Password   string
-	Login      bool
-	Handler    telegram.UpdateHandler
+	AppID       int
+	AppHash     string
+	SessionDir  string
+	Phone       string
+	Password    string
+	Login       bool
+	Handler     telegram.UpdateHandler
+	ProxyAddr   string
+	ProxySecret string
 }
 
-func telegramClientOptions() telegram.Options {
-	return telegram.Options{}
+// buildTelegramOptions constructs telegram.Options for Open. When an MTProto
+// proxy is configured it wires a dcs.MTProxy resolver; construction does not
+// dial the network.
+func buildTelegramOptions(o Options) (telegram.Options, error) {
+	var opts telegram.Options
+	if o.ProxyAddr == "" && o.ProxySecret == "" {
+		return opts, nil
+	}
+	if o.ProxyAddr == "" {
+		return opts, fmt.Errorf("proxy addr is required when proxy secret is set")
+	}
+	if o.ProxySecret == "" {
+		return opts, fmt.Errorf("proxy secret is required when proxy addr is set")
+	}
+	secret, err := hex.DecodeString(o.ProxySecret)
+	if err != nil {
+		return opts, fmt.Errorf("parse proxy secret: %w", err)
+	}
+	resolver, err := dcs.MTProxy(o.ProxyAddr, secret, dcs.MTProxyOptions{})
+	if err != nil {
+		return opts, fmt.Errorf("create MTProxy resolver: %w", err)
+	}
+	opts.Resolver = resolver
+	return opts, nil
 }
 
 func Open(ctx context.Context, o Options) (*user.User, error) {
@@ -43,10 +69,14 @@ func Open(ctx context.Context, o Options) (*user.User, error) {
 	if phone == "" {
 		phone = os.Getenv("TG_PHONE")
 	}
+	topts, err := buildTelegramOptions(o)
+	if err != nil {
+		return nil, err
+	}
 	uopts := user.Options{
 		Dir:     o.SessionDir,
 		Handler: o.Handler,
-		Client:  telegramClientOptions(),
+		Client:  topts,
 	}
 	var codeFn auth.CodeAuthenticator = auth.CodeAuthenticatorFunc(func(ctx context.Context, sentCode *tg.AuthSentCode) (string, error) {
 		return prompt(ctx, "code: ")

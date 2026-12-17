@@ -47,7 +47,28 @@ dump:
   rescan: 100
   interval: 600
   progress: auto
+proxy:
+  addr: proxy.example.com:443
+  secret: "dd0123456789abcdef0123456789abcdef"
 ```
+
+### MTProto-прокси
+
+Доступ к Telegram можно пустить через MTProto-прокси (поддерживаются обычные,
+`dd...` secure и `ee...` fake-TLS секреты). Параметры задаются в секции `proxy`
+конфига либо флагами `--proxy HOST:PORT` и `--proxy-secret HEX`; флаги
+переопределяют конфиг. Адрес и секрет нужно задавать вместе, секрет — валидный
+hex (как в ссылке `tg://proxy?server=...&port=...&secret=...`).
+
+```bash
+./bin/tgch_dump login --out /path/archive \
+  --proxy proxy.example.com:443 --proxy-secret dd0123456789abcdef0123456789abcdef
+./bin/tgch_dump dump --out /path/archive --proxy proxy.example.com:443 \
+  --proxy-secret dd0123456789abcdef0123456789abcdef @pravets_it
+```
+
+Прокси используется командами `login`, `dump` и `daemon`; `verify` работает
+офлайн и прокси не требует.
 
 Приоритет источников: **CLI-флаг > переменная окружения > конфиг > значения по умолчанию**.
 Переменные окружения: `TG_APP_ID`, `TG_APP_HASH`, `TG_PHONE`, `TG_PASSWORD`.

@@ -149,6 +149,91 @@ dump: {limit: 7, rescan: 33, interval: 77, progress: bar, media: false}
 	}
 }
 
+func TestParseProxyFromConfigAndFlags(t *testing.T) {
+	isolateConfig(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	os.WriteFile(cfgPath, []byte(`
+telegram: {api_id: 111, api_hash: "cfg"}
+out: /cfg/out
+channels: ["@fromcfg"]
+proxy:
+  addr: proxy.cfg:443
+  secret: dd0123456789abcdef0123456789abcdef
+`), 0o600)
+	cfg, err := Parse([]string{"dump", "--config", cfgPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ProxyAddr != "proxy.cfg:443" || cfg.ProxySecret != "dd0123456789abcdef0123456789abcdef" {
+		t.Fatalf("proxy from config: addr=%q secret=%q", cfg.ProxyAddr, cfg.ProxySecret)
+	}
+	cfg, err = Parse([]string{"dump", "--config", cfgPath, "--proxy", "proxy.cli:8443", "--proxy-secret", "00112233445566778899aabbccddeeff"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ProxyAddr != "proxy.cli:8443" || cfg.ProxySecret != "00112233445566778899aabbccddeeff" {
+		t.Fatalf("proxy flag override: addr=%q secret=%q", cfg.ProxyAddr, cfg.ProxySecret)
+	}
+	// No proxy by default.
+	cfg, err = Parse([]string{"verify", "--out", "/tmp/a", "@ch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ProxyAddr != "" || cfg.ProxySecret != "" {
+		t.Fatalf("unexpected default proxy: %+v", cfg)
+	}
+}
+
+func TestParseProxyValidation(t *testing.T) {
+	isolateConfig(t)
+	t.Setenv("TG_APP_ID", "123")
+	t.Setenv("TG_APP_HASH", "abc")
+	cases := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"addr without secret", []string{"dump", "--out", "/tmp/arch", "--proxy", "p:443", "@ch"}, []string{"--proxy", "--proxy-secret"}},
+		{"secret without addr", []string{"dump", "--out", "/tmp/arch", "--proxy-secret", "00112233445566778899aabbccddeeff", "@ch"}, []string{"--proxy", "--proxy-secret"}},
+		{"invalid hex", []string{"dump", "--out", "/tmp/arch", "--proxy", "p:443", "--proxy-secret", "zzzz", "@ch"}, []string{"proxy-secret"}},
+		{"odd hex", []string{"dump", "--out", "/tmp/arch", "--proxy", "p:443", "--proxy-secret", "dd0", "@ch"}, []string{"proxy-secret"}},
+	}
+	for _, tc := range cases {
+		_, err := Parse(tc.args)
+		if err == nil {
+			t.Fatalf("%s: expected error", tc.name)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Fatalf("%s: err %q does not mention %q", tc.name, err, w)
+			}
+		}
+	}
+	// Valid forms: simple, dd, ee with and without fake-TLS domain.
+	for _, secret := range []string{
+		"00112233445566778899aabbccddeeff",
+		"dd00112233445566778899aabbccddeeff",
+		"ee00112233445566778899aabbccddeeff",
+		"ee00112233445566778899aabbccddeeff6578616d706c652e636f6d",
+	} {
+		cfg, err := Parse([]string{"dump", "--out", "/tmp/arch", "--proxy", "p:443", "--proxy-secret", secret, "@ch"})
+		if err != nil {
+			t.Fatalf("secret %q rejected: %v", secret, err)
+		}
+		if cfg.ProxyAddr != "p:443" || cfg.ProxySecret != secret {
+			t.Fatalf("secret %q: cfg=%+v", secret, cfg)
+		}
+	}
+	// Invalid proxy in config must be rejected too.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	os.WriteFile(cfgPath, []byte("proxy: {addr: p:443}\n"), 0o600)
+	if _, err := Parse([]string{"dump", "--config", cfgPath, "--out", "/tmp/arch", "@ch"}); err == nil || !strings.Contains(err.Error(), "--proxy-secret") {
+		t.Fatalf("incomplete config proxy: %v", err)
+	}
+}
+
 func TestParseVerifyOfflineWithConfig(t *testing.T) {
 	isolateConfig(t)
 	cfg, err := Parse([]string{"verify", "--out", "/tmp/a", "@pravets_it"})

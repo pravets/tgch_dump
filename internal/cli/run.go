@@ -29,6 +29,7 @@ func Run(cfg Config) error {
 		u, err := tgclient.Open(ctx, tgclient.Options{
 			AppID: cfg.AppID, AppHash: cfg.AppHash, SessionDir: cfg.SessionDir,
 			Phone: cfg.Phone, Password: cfg.Password, Login: true,
+			ProxyAddr: cfg.ProxyAddr, ProxySecret: cfg.ProxySecret,
 		})
 		if err != nil {
 			return err
@@ -76,6 +77,7 @@ func Run(cfg Config) error {
 	u, err := tgclient.Open(ctx, tgclient.Options{
 		AppID: cfg.AppID, AppHash: cfg.AppHash, SessionDir: cfg.SessionDir,
 		Phone: cfg.Phone, Password: cfg.Password, Handler: disp,
+		ProxyAddr: cfg.ProxyAddr, ProxySecret: cfg.ProxySecret,
 	})
 	if err != nil {
 		return err

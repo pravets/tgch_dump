@@ -94,7 +94,15 @@ func (p *Progress) writePlainStatus(t time.Time) {
 		}
 	}
 
-	fmt.Fprintf(p.out, "[%s] %s/%s (%s), %.1f msg/s, ETA %s, +%d ~%d, media %d, %s\n",
+	line := fmt.Sprintf("[%s] %s/%s (%s), %.1f msg/s, ETA %s, +%d ~%d, media %d, %s",
 		p.slug, processedLabel, total, pct, rate, eta,
 		p.added, p.updated, p.media, FormatBytes(p.bytes))
+	if p.fileActive {
+		fileBytes := FormatBytes(p.fileDone)
+		if p.fileTotal > 0 {
+			fileBytes = fmt.Sprintf("%s/%s", FormatBytes(p.fileDone), FormatBytes(p.fileTotal))
+		}
+		line += fmt.Sprintf(", file %s %s %s", p.fileName, filePercentLabel(p.fileDone, p.fileTotal), fileBytes)
+	}
+	fmt.Fprintln(p.out, line)
 }

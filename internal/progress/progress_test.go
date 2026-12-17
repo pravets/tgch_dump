@@ -2,11 +2,14 @@ package progress
 
 import (
 	"bytes"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
@@ -367,5 +370,296 @@ func TestCloseIdempotent(t *testing.T) {
 	p.FileDone()
 	if buf.String() != first {
 		t.Fatalf("output changed after Close: %q", buf.String())
+	}
+}
+
+// renderScreen applies the small ANSI subset emitted by bar mode (\r, \n,
+// CSI nA and CSI 2K) to a virtual terminal so tests can inspect the currently
+// visible frame instead of historical bytes.
+func renderScreen(raw string) []string {
+	rows := [][]rune{{}}
+	row, col := 0, 0
+	ensure := func(r int) {
+		for len(rows) <= r {
+			rows = append(rows, []rune{})
+		}
+	}
+	put := func(ch rune) {
+		ensure(row)
+		for len(rows[row]) < col {
+			rows[row] = append(rows[row], ' ')
+		}
+		if col < len(rows[row]) {
+			rows[row][col] = ch
+		} else {
+			rows[row] = append(rows[row], ch)
+		}
+		col++
+	}
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		if c == '\x1b' && i+1 < len(raw) && raw[i+1] == '[' {
+			j := i + 2
+			for j < len(raw) && ((raw[j] >= '0' && raw[j] <= '9') || raw[j] == ';' || raw[j] == '?') {
+				j++
+			}
+			if j < len(raw) {
+				params := raw[i+2 : j]
+				cmd := raw[j]
+				n := 0
+				if params != "" {
+					n, _ = strconv.Atoi(params)
+				}
+				switch cmd {
+				case 'A':
+					row -= n
+					if row < 0 {
+						row = 0
+					}
+				case 'K':
+					ensure(row)
+					rows[row] = []rune{}
+				}
+				i = j + 1
+				continue
+			}
+		}
+		if c == '\r' {
+			col = 0
+			i++
+			continue
+		}
+		if c == '\n' {
+			row++
+			col = 0
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		put(r)
+		i += size
+	}
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = string(r)
+	}
+	return out
+}
+
+func screenLines(raw string) []string {
+	var out []string
+	for _, line := range renderScreen(raw) {
+		if strings.TrimSpace(line) != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func lineContaining(lines []string, sub string) string {
+	for _, line := range lines {
+		if strings.Contains(line, sub) {
+			return line
+		}
+	}
+	return ""
+}
+
+func TestBarShowsOverallAndFileSimultaneously(t *testing.T) {
+	var buf bytes.Buffer
+	now := time.Unix(1000, 0)
+	p := New(Options{Mode: "bar", Out: &buf, IsTTY: true, Now: func() time.Time { return now }})
+	p.StartChannel("ch", 10)
+	p.AddMessages(5)
+	p.SetCounters(1, 2, 3, 4<<20)
+	p.FileStart("video.mp4", 100<<20)
+	now = now.Add(2 * time.Second)
+	p.FileProgress(50 << 20)
+
+	lines := screenLines(buf.String())
+	if len(lines) != 2 {
+		t.Fatalf("expected exactly two visible frame lines, got %q", lines)
+	}
+	overall := lineContaining(lines, "ch |")
+	file := lineContaining(lines, "video.mp4")
+	if overall == "" || file == "" {
+		t.Fatalf("missing overall or file line in frame: %q", lines)
+	}
+	for _, want := range []string{"5/10", "50%", "+1 ~2", "media 3", "4.0 MB", "ETA"} {
+		if !strings.Contains(overall, want) {
+			t.Errorf("overall line missing %q: %q", want, overall)
+		}
+	}
+	for _, want := range []string{"video.mp4", "50%", "50.0 MB/100.0 MB", "25.0 MB/s", "ETA"} {
+		if !strings.Contains(file, want) {
+			t.Errorf("file line missing %q: %q", want, file)
+		}
+	}
+	for _, line := range lines {
+		if strings.Contains(line, "ch |") && strings.Contains(line, "video.mp4") {
+			t.Fatalf("overall and file text interleaved on one line: %q", line)
+		}
+	}
+
+	// Event line must not corrupt the two-line frame.
+	p.Event("new #9")
+	lines = screenLines(buf.String())
+	if len(lines) != 3 {
+		t.Fatalf("expected event plus two frame lines, got %q", lines)
+	}
+	if !strings.Contains(lines[0], "new #9") ||
+		!strings.Contains(lines[1], "ch |") ||
+		!strings.Contains(lines[2], "video.mp4") {
+		t.Fatalf("event/frame lines corrupted: %q", lines)
+	}
+
+	// FileDone removes only the file line and leaves the overall frame intact.
+	p.FileDone()
+	lines = screenLines(buf.String())
+	if len(lines) != 2 {
+		t.Fatalf("expected event plus overall line after FileDone, got %q", lines)
+	}
+	if strings.Contains(strings.Join(lines, "\n"), "video.mp4") {
+		t.Fatalf("file line survived FileDone: %q", lines)
+	}
+	if !strings.Contains(lines[1], "ch |") || !strings.Contains(lines[1], "5/10") {
+		t.Fatalf("overall line missing after FileDone: %q", lines)
+	}
+	p.Close()
+	if remaining := screenLines(buf.String()); len(remaining) != 0 {
+		// Close cleared the frame below the historical event line; only the
+		// event line printed earlier may remain on screen.
+		if len(remaining) != 1 || !strings.Contains(remaining[0], "new #9") {
+			t.Fatalf("frame not cleared on Close: %q", remaining)
+		}
+	}
+}
+
+func TestBarUnknownTotalWithActiveFile(t *testing.T) {
+	var buf bytes.Buffer
+	now := time.Unix(1000, 0)
+	p := New(Options{Mode: "bar", Out: &buf, IsTTY: true, Now: func() time.Time { return now }})
+	p.StartChannel("ch", 0)
+	p.AddMessages(2)
+	p.FileStart("stream.bin", 100<<20)
+	now = now.Add(time.Second)
+	p.FileProgress(50 << 20)
+
+	lines := screenLines(buf.String())
+	if len(lines) != 2 {
+		t.Fatalf("expected two lines, got %q", lines)
+	}
+	overall := lineContaining(lines, "ch |")
+	file := lineContaining(lines, "stream.bin")
+	if !strings.Contains(overall, "2/-") || !strings.Contains(overall, "--%") {
+		t.Fatalf("unknown overall state missing: %q", overall)
+	}
+	if !strings.Contains(file, "50%") {
+		t.Fatalf("file progress missing: %q", file)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, bad := range []string{"NaN", "%!", "progress error"} {
+		if strings.Contains(joined, bad) {
+			t.Fatalf("unknown-total output contains %q: %q", bad, joined)
+		}
+	}
+	p.Close()
+}
+
+func TestPlainStatusIncludesActiveFile(t *testing.T) {
+	var buf bytes.Buffer
+	now := time.Unix(1000, 0)
+	p := New(Options{Mode: "plain", Out: &buf, Now: func() time.Time { return now }})
+	p.StartChannel("ch", 10)
+	p.AddMessages(2)
+	p.FileStart("video.mp4", 100<<20)
+	now = now.Add(5 * time.Second)
+	p.FileProgress(25 << 20)
+	p.FileDone()
+	now = now.Add(5 * time.Second)
+	p.AddMessages(1)
+	p.FinishChannel("ok")
+
+	out := buf.String()
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) < 4 {
+		t.Fatalf("expected start, periodic file status, final status, done; got %q", out)
+	}
+	if !strings.Contains(lines[1], "[ch] 2/10 (20%)") ||
+		!strings.Contains(lines[1], "file video.mp4 25% 25.0 MB/100.0 MB") {
+		t.Fatalf("plain periodic line missing file info: %q", lines[1])
+	}
+	if strings.Contains(lines[2], "video.mp4") {
+		t.Fatalf("file info survived FileDone: %q", lines[2])
+	}
+	if !strings.Contains(lines[2], "[ch] 3/10 (30%)") {
+		t.Fatalf("overall progress missing after FileDone: %q", lines[2])
+	}
+	if strings.Contains(out, "\x1b") {
+		t.Fatalf("plain output contains ANSI: %q", out)
+	}
+}
+
+func TestBarNarrowWidthTruncatesSafely(t *testing.T) {
+	var buf bytes.Buffer
+	now := time.Unix(1000, 0)
+	p := New(Options{Mode: "bar", Out: &buf, IsTTY: true, Width: 40, Now: func() time.Time { return now }})
+	p.StartChannel("very-long-channel-name-for-narrow", 10)
+	p.AddMessages(5)
+	p.SetCounters(1, 2, 3, 4<<20)
+	p.FileStart("Презентация к докладу (очень длинная).pdf", 100<<20)
+	now = now.Add(2 * time.Second)
+	p.FileProgress(50 << 20)
+
+	lines := screenLines(buf.String())
+	if len(lines) != 2 {
+		t.Fatalf("expected two visible lines, got %q", lines)
+	}
+	for _, line := range lines {
+		if len([]rune(line)) > 40 {
+			t.Errorf("line exceeds width 40 (%d): %q", len([]rune(line)), line)
+		}
+	}
+	overall := lineContaining(lines, "5/10")
+	file := lineContaining(lines, "50.0 MB/100.0 MB")
+	if overall == "" || file == "" {
+		t.Fatalf("narrow frame lost key progress info: %q", lines)
+	}
+	if !strings.Contains(overall, "50%") {
+		t.Errorf("overall percent missing: %q", overall)
+	}
+	if !strings.Contains(file, "...") || !strings.Contains(file, "50%") {
+		t.Errorf("long file name not truncated cleanly: %q", file)
+	}
+	p.Close()
+}
+
+func TestBarFallsBackToPlainWhenANSIConsoleUnavailable(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "progress-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := f.Name()
+	p := New(Options{Mode: "bar", Out: f, IsTTY: true})
+	p.StartChannel("ch", 10)
+	p.AddMessages(5)
+	p.FileStart("video.mp4", 100<<20)
+	p.FileProgress(50 << 20)
+	p.FinishChannel("ok")
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(data)
+	if strings.Contains(out, "\x1b") {
+		t.Fatalf("fallback output contains ANSI: %q", out)
+	}
+	for _, want := range []string{"[ch] start: 0/10", "[ch] done: ok"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("fallback plain output missing %q: %q", want, out)
+		}
 	}
 }

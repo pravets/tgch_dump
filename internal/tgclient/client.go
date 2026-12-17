@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/gotd/td/telegram"
+	"golang.org/x/term"
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/telegram/dcs"
 	"github.com/gotd/td/telegram/user"
@@ -91,7 +92,7 @@ func Open(ctx context.Context, o Options) (*user.User, error) {
 		pass := o.Password
 		if pass == "" {
 			var err error
-			if pass, err = prompt(ctx, "2fa password (empty if none): "); err != nil {
+			if pass, err = promptSecret(ctx, "2fa password (empty if none): "); err != nil {
 				return nil, err
 			}
 		}
@@ -147,5 +148,35 @@ func promptFrom(ctx context.Context, label string, r *bufio.Reader) (string, err
 			return "", res.err
 		}
 		return strings.TrimSpace(res.line), nil
+	}
+}
+
+// promptSecret reads a secret without echoing it when stdin is a terminal.
+// In non-TTY mode (pipes, CI, tests) it falls back to the shared line reader
+// so the input can still be piped.
+func promptSecret(ctx context.Context, label string) (string, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return promptFrom(ctx, label, stdin())
+	}
+	fmt.Fprint(os.Stderr, label)
+	type readResult struct {
+		line string
+		err  error
+	}
+	ch := make(chan readResult, 1)
+	go func() {
+		b, err := term.ReadPassword(fd)
+		ch <- readResult{line: string(b), err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		fmt.Fprintln(os.Stderr)
+		if res.err != nil {
+			return "", res.err
+		}
+		return res.line, nil
 	}
 }
